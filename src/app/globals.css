@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+:root {
+  --font-outfit: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #05070b;
+    color: #f8fafc;
+    font-family: var(--font-outfit);
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+}
+
+@keyframes nearMissPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.72);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, -6px) scale(1.08);
+  }
+  32% {
+    transform: translate(-50%, -10px) scale(1);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, -26px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -44px) scale(0.95);
+  }
+}
+
+.animate-near-miss {
+  animation: nearMissPop 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes nitroPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 18px rgba(0, 162, 255, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 32px rgba(56, 210, 255, 0.95);
+  }
+}
+
+.animate-nitro-pulse {
+  animation: nitroPulse 0.45s ease-in-out infinite;
+}
+
+@keyframes speedLineFade {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+.speed-vignette {
+  background: radial-gradient(
+    ellipse at center,
+    transparent 52%,
+    rgba(0, 140, 255, 0.14) 82%,
+    rgba(0, 120, 255, 0.34) 100%
+  );
+  animation: speedLineFade 0.25s ease-in-out infinite;
+}
