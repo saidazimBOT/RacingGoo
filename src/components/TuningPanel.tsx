@@ -363,7 +363,10 @@ export default function TuningPanel({
       </div>
 
       {/* Footer Save / Done Button */}
-      <div className="px-4 sm:px-5 py-3 border-t border-white/10 bg-black/35">
+      <div
+        className="px-4 sm:px-5 pt-3 border-t border-white/10 bg-black/35"
+        style={{ paddingBottom: "max(12px, env(safe-area-inset-bottom))" }}
+      >
         <button
           type="button"
           onClick={onClose}

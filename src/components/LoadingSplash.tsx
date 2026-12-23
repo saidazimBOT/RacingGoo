@@ -108,7 +108,7 @@ export default function LoadingSplash({
       aria-live="polite"
       aria-label={stageText}
       aria-hidden={fading}
-      className={`fixed inset-0 z-50 bg-[#050811] transition-opacity duration-[800ms] ease-out ${
+      className={`fixed inset-0 z-50 bg-[#050811] overflow-hidden touch-none select-none transition-opacity duration-[800ms] ease-out ${
         fading ? "opacity-0 pointer-events-none" : "opacity-100"
       }`}
     >
@@ -130,7 +130,14 @@ export default function LoadingSplash({
       />
 
       {/* Live Responsive HTML/CSS Loading Overlay */}
-      <div className="fixed inset-x-0 bottom-0 flex flex-col items-center justify-end px-4 pb-3 sm:pb-5 pt-6 gap-2 sm:gap-2.5 h-[28%] sm:h-[24%]">
+      <div
+        className="fixed inset-x-0 bottom-0 flex flex-col items-center justify-end px-4 pt-6 gap-2 sm:gap-2.5 h-[30%] sm:h-[24%] max-w-full overflow-hidden"
+        style={{
+          paddingBottom: "max(14px, env(safe-area-inset-bottom))",
+          paddingLeft: "max(16px, env(safe-area-inset-left))",
+          paddingRight: "max(16px, env(safe-area-inset-right))",
+        }}
+      >
         {/* Subtle solid dark-navy backing band to guarantee zero bleed-through on any aspect ratio */}
         <div className="relative w-full max-w-2xl flex flex-col items-center gap-1.5 sm:gap-2">
           {/* Primary LOADING... {progress}% Row + Active Spinning Circle */}

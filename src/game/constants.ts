@@ -173,6 +173,20 @@ export const WEATHER_CONFIGS: Record<WeatherMode, WeatherConfig> = {
 
 export const BEST_SCORE_KEY = "racinggoo_best_score_v1";
 export const SELECTED_CAR_KEY = "racinggoo_selected_car_v1";
+export const AUTO_GAS_KEY = "racinggoo_auto_gas_v1";
+
+/**
+ * Reliable mobile/touch mode detector shared by React UI and the 3D engine.
+ * Re-evaluated immediately on load, resize, and orientationchange.
+ */
+export function detectMobileMode(): boolean {
+  if (typeof window === "undefined") return false;
+  const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
+  const touchPoints =
+    typeof navigator !== "undefined" ? (navigator.maxTouchPoints ?? 0) > 0 : false;
+  const narrow = window.innerWidth <= 900;
+  return coarse || touchPoints || narrow;
+}
 
 // Sidewalk surface elevation (matches sidewalk BoxGeometry height 0.24 placed at y = 0.12)
 export const SIDEWALK_TOP_Y = 0.24;

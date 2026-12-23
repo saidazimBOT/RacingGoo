@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_PLAYER_CAR_ID,
+  detectMobileMode,
   getPlayerCarConfig,
   PLAYER_CARS,
 } from "@/game/constants";
@@ -49,6 +50,7 @@ const INITIAL_HUD: HudSnapshot = {
   nitro: 100,
   isNitroActive: false,
   isHornActive: false,
+  autoGas: false,
   crashFlash: 0,
   combo: 1,
   comboTimer: 0,
@@ -97,10 +99,23 @@ export default function RacingGooGame() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [popups, setPopups] = useState<NearMissPopup[]>([]);
   const [muted, setMuted] = useState(false);
-  const [isTouchDevice, setIsTouchDevice] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
+  const [isPortrait, setIsPortrait] = useState(false);
   const [tuningOpen, setTuningOpen] = useState(false);
   const [tuning, setTuning] = useState<CarTuningConfig>(DEFAULT_TUNING);
   const [splashComplete, setSplashComplete] = useState(false);
+
+  // True multi-touch active button states & pointer ID trackers (zero stuck buttons)
+  const [steerActive, setSteerActive] = useState<"left" | "right" | null>(null);
+  const [gasActive, setGasActive] = useState(false);
+  const [brakeActive, setBrakeActive] = useState(false);
+  const [nitroActiveBtn, setNitroActiveBtn] = useState(false);
+  const steerPadRef = useRef<HTMLDivElement | null>(null);
+  const steerPointerIdRef = useRef<number | null>(null);
+  const gasPointerIdRef = useRef<number | null>(null);
+  const brakePointerIdRef = useRef<number | null>(null);
+  const hornPointerIdRef = useRef<number | null>(null);
+  const nitroPointerIdRef = useRef<number | null>(null);
 
   const handleSplashComplete = useCallback(() => {
     setSplashComplete(true);
@@ -111,17 +126,55 @@ export default function RacingGooGame() {
     setTuning(loadTuning());
   }, []);
 
-  // Detect touch/mobile devices for responsive on-screen controls
+  // Instant automatic Mobile Mode + orientation detection (re-checks on resize & orientationchange)
   useEffect(() => {
-    const checkTouch = () => {
-      const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
-      const small = window.innerWidth <= 860;
-      setIsTouchDevice(coarse || small || "ontouchstart" in window);
+    const checkMobile = () => {
+      setIsMobile(detectMobileMode());
+      setIsPortrait(window.innerHeight > window.innerWidth);
     };
-    checkTouch();
-    window.addEventListener("resize", checkTouch);
-    return () => window.removeEventListener("resize", checkTouch);
+    checkMobile();
+    window.addEventListener("resize", checkMobile);
+    window.addEventListener("orientationchange", checkMobile);
+    return () => {
+      window.removeEventListener("resize", checkMobile);
+      window.removeEventListener("orientationchange", checkMobile);
+    };
   }, []);
+
+  // Unlock Web Audio on the very first touch / pointer interaction (iOS Safari & mobile Chrome)
+  useEffect(() => {
+    const unlockOnce = () => {
+      engineRef.current?.unlockAudio();
+      window.removeEventListener("pointerdown", unlockOnce);
+      window.removeEventListener("touchstart", unlockOnce);
+    };
+    window.addEventListener("pointerdown", unlockOnce, { passive: true });
+    window.addEventListener("touchstart", unlockOnce, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlockOnce);
+      window.removeEventListener("touchstart", unlockOnce);
+    };
+  }, []);
+
+  const clearTouchStates = useCallback(() => {
+    steerPointerIdRef.current = null;
+    gasPointerIdRef.current = null;
+    brakePointerIdRef.current = null;
+    hornPointerIdRef.current = null;
+    nitroPointerIdRef.current = null;
+    setSteerActive(null);
+    setGasActive(false);
+    setBrakeActive(false);
+    setNitroActiveBtn(false);
+    engineRef.current?.resetInputs();
+  }, []);
+
+  // Guarantee zero stuck touch controls when leaving playing state or blurring window
+  useEffect(() => {
+    if (hud.phase !== "playing") {
+      clearTouchStates();
+    }
+  }, [hud.phase, clearTouchStates]);
 
   // Initialize Three.js engine once
   useEffect(() => {
@@ -233,14 +286,7 @@ export default function RacingGooGame() {
     };
 
     const handleBlur = () => {
-      engineRef.current?.stopHorn();
-      engineRef.current?.setInput({
-        left: false,
-        right: false,
-        up: false,
-        down: false,
-        nitro: false,
-      });
+      clearTouchStates();
     };
 
     window.addEventListener("keydown", handleKeyDown, { passive: false });
@@ -251,11 +297,89 @@ export default function RacingGooGame() {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [hud.phase, hud.modelsReady, tuningOpen, splashComplete]);
+  }, [hud.phase, hud.modelsReady, tuningOpen, splashComplete, clearTouchStates]);
 
-  const setControl = useCallback((key: keyof InputState, value: boolean) => {
-    engineRef.current?.setInput({ [key]: value });
+  const handleAutoGasToggle = useCallback(() => {
+    engineRef.current?.setAutoGas(!hud.autoGas);
+  }, [hud.autoGas]);
+
+  // Smooth thumb-slide steering pad handlers (sliding left <-> right switches direction cleanly)
+  const applySteerFromClientX = useCallback((clientX: number) => {
+    const pad = steerPadRef.current;
+    if (!pad) return;
+    const rect = pad.getBoundingClientRect();
+    const dir: "left" | "right" = clientX < rect.left + rect.width * 0.5 ? "left" : "right";
+    setSteerActive(dir);
+    engineRef.current?.setTouchInput({
+      left: dir === "left",
+      right: dir === "right",
+    });
   }, []);
+
+  const steerPadHandlers = {
+    onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      if (steerPointerIdRef.current !== null && steerPointerIdRef.current !== e.pointerId) {
+        return;
+      }
+      steerPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      engineRef.current?.unlockAudio();
+      applySteerFromClientX(e.clientX);
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => {
+      if (steerPointerIdRef.current !== e.pointerId) return;
+      e.preventDefault();
+      applySteerFromClientX(e.clientX);
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => {
+      if (steerPointerIdRef.current !== e.pointerId) return;
+      e.preventDefault();
+      steerPointerIdRef.current = null;
+      setSteerActive(null);
+      engineRef.current?.setTouchInput({ left: false, right: false });
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLDivElement>) => {
+      if (steerPointerIdRef.current !== e.pointerId) return;
+      steerPointerIdRef.current = null;
+      setSteerActive(null);
+      engineRef.current?.setTouchInput({ left: false, right: false });
+    },
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+  };
+
+  const makePedalHandlers = (
+    pointerRef: React.MutableRefObject<number | null>,
+    onChange: (pressed: boolean) => void
+  ) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      pointerRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      engineRef.current?.unlockAudio();
+      onChange(true);
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (pointerRef.current !== e.pointerId) return;
+      e.preventDefault();
+      pointerRef.current = null;
+      onChange(false);
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (pointerRef.current !== e.pointerId) return;
+      pointerRef.current = null;
+      onChange(false);
+    },
+    onPointerLeave: (e: React.PointerEvent<HTMLButtonElement>) => {
+      // Only clear on leave if pointer capture is unavailable
+      if (pointerRef.current !== e.pointerId) return;
+      if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        pointerRef.current = null;
+        onChange(false);
+      }
+    },
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+  });
 
   const handleWeatherChange = useCallback((mode: WeatherMode) => {
     engineRef.current?.applyWeather(mode);
@@ -296,20 +420,25 @@ export default function RacingGooGame() {
     [hud.selectedCarId]
   );
 
-  const hornTouchHandlers = {
-    onPointerDown: (e: React.PointerEvent) => {
-      e.preventDefault();
-      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-      engineRef.current?.startHorn();
-    },
-    onPointerUp: (e: React.PointerEvent) => {
-      e.preventDefault();
-      engineRef.current?.stopHorn();
-    },
-    onPointerCancel: () => engineRef.current?.stopHorn(),
-    onPointerLeave: () => engineRef.current?.stopHorn(),
-    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
-  };
+  const hornTouchHandlers = makePedalHandlers(hornPointerIdRef, (pressed) => {
+    if (pressed) engineRef.current?.startHorn();
+    else engineRef.current?.stopHorn();
+  });
+
+  const gasTouchHandlers = makePedalHandlers(gasPointerIdRef, (pressed) => {
+    setGasActive(pressed);
+    engineRef.current?.setTouchInput({ gas: pressed });
+  });
+
+  const brakeTouchHandlers = makePedalHandlers(brakePointerIdRef, (pressed) => {
+    setBrakeActive(pressed);
+    engineRef.current?.setTouchInput({ brake: pressed });
+  });
+
+  const nitroTouchHandlers = makePedalHandlers(nitroPointerIdRef, (pressed) => {
+    setNitroActiveBtn(pressed);
+    engineRef.current?.setTouchInput({ nitro: pressed });
+  });
 
   const handlePauseToggle = useCallback(() => {
     if (!engineRef.current) return;
@@ -328,21 +457,6 @@ export default function RacingGooGame() {
     engineRef.current?.setMuted(next);
   }, [muted]);
 
-  const touchBtnHandlers = (key: keyof InputState) => ({
-    onPointerDown: (e: React.PointerEvent) => {
-      e.preventDefault();
-      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-      setControl(key, true);
-    },
-    onPointerUp: (e: React.PointerEvent) => {
-      e.preventDefault();
-      setControl(key, false);
-    },
-    onPointerCancel: () => setControl(key, false),
-    onPointerLeave: () => setControl(key, false),
-    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
-  });
-
   const isNewRecord = hud.phase === "gameover" && hud.score > 0 && hud.score >= hud.bestScore;
   const activeCarIndex = Math.max(
     0,
@@ -353,7 +467,16 @@ export default function RacingGooGame() {
     hud.phase === "menu" && splashComplete && !tuningOpen && hud.modelsReady;
 
   return (
-    <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#05070b] select-none">
+    <div
+      className="relative h-[100dvh] w-full overflow-hidden bg-[#05070b] select-none touch-none"
+      style={{
+        touchAction: "none",
+        userSelect: "none",
+        WebkitUserSelect: "none",
+        WebkitTouchCallout: "none",
+        overscrollBehavior: "none",
+      }}
+    >
       {/* Real 0% to 100% Dynamic Loading Screen Overlay */}
       <LoadingSplash
         progress={hud.loadingProgress}
@@ -394,9 +517,15 @@ export default function RacingGooGame() {
       {/* ===================== START SCREEN OVERLAY ===================== */}
       {hud.phase === "menu" && splashComplete && (
         <div
-          className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between px-4 py-5 sm:py-8 ${
+          className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between px-4 ${
             tuningOpen ? "items-start md:pl-8" : "items-center"
           }`}
+          style={{
+            paddingTop: "max(14px, env(safe-area-inset-top))",
+            paddingBottom: "max(16px, env(safe-area-inset-bottom))",
+            paddingLeft: "max(14px, env(safe-area-inset-left))",
+            paddingRight: "max(14px, env(safe-area-inset-right))",
+          }}
         >
           {/* Top / Upper-Center: Title + Weather Selector + TYUNING Button */}
           <div
@@ -521,8 +650,8 @@ export default function RacingGooGame() {
                 </div>
               )}
 
-              {/* Compact Desktop Controls Hint */}
-              {!isTouchDevice && (
+              {/* Compact Desktop Controls Hint (hidden in mobile mode) */}
+              {!isMobile && (
                 <div className="flex items-center gap-2 text-[11px] font-semibold tracking-wider text-white/80 bg-black/35 backdrop-blur-sm px-3.5 py-1.5 rounded-full border border-white/10">
                   <span>
                     <kbd className="px-1.5 py-0.5 rounded bg-white/15 text-white font-[family-name:var(--font-mono)]">
@@ -633,70 +762,175 @@ export default function RacingGooGame() {
 
       {/* ===================== IN-GAME HUD ===================== */}
       {(hud.phase === "playing" || hud.phase === "paused") && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 sm:p-5">
-          {/* Top Bar: Score/Distance & Pause/Mute */}
-          <div className="flex items-start justify-between gap-2">
-            {/* Score + Distance + Combo */}
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center gap-3 px-3.5 py-2 rounded-2xl bg-black/50 backdrop-blur-md border border-white/12 shadow-lg">
-                <div>
-                  <div className="text-[10px] font-bold tracking-[0.18em] uppercase text-white/60">
-                    Score
+        <div
+          className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 sm:p-5"
+          style={{
+            paddingTop: "max(12px, env(safe-area-inset-top))",
+            paddingLeft: "max(12px, env(safe-area-inset-left))",
+            paddingRight: "max(12px, env(safe-area-inset-right))",
+            paddingBottom: "max(12px, env(safe-area-inset-bottom))",
+          }}
+        >
+          {/* Top Bar: Compact mobile pills OR full desktop Score/Dist + Pause/Mute */}
+          {isMobile ? (
+            <div className="flex items-start justify-between gap-2">
+              {/* Compact Translucent Speed / Score / Best Pill + Thin Nitro Strip */}
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <div className="flex items-center gap-2.5 px-3 py-1.5 rounded-2xl bg-black/55 backdrop-blur-md border border-white/15 shadow-lg">
+                  <div className="flex items-baseline gap-0.5">
+                    <span
+                      className={`font-[family-name:var(--font-mono)] text-xl font-extrabold leading-none tabular-nums ${
+                        hud.isNitroActive ? "text-[#38bdf8]" : "text-white"
+                      }`}
+                    >
+                      {String(hud.speedKmh).padStart(3, "0")}
+                    </span>
+                    <span className="text-[9px] font-bold uppercase text-white/55 ml-0.5">
+                      KM/H
+                    </span>
                   </div>
-                  <div className="font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-extrabold leading-none text-white">
-                    {hud.score.toLocaleString()}
+                  <div className="h-5 w-[1px] bg-white/15" />
+                  <div className="flex flex-col leading-none">
+                    <span className="text-[8px] font-bold uppercase tracking-wider text-white/55">
+                      Score
+                    </span>
+                    <span className="font-[family-name:var(--font-mono)] text-sm font-extrabold text-white tabular-nums">
+                      {hud.score.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="h-5 w-[1px] bg-white/15" />
+                  <div className="flex flex-col leading-none">
+                    <span className="text-[8px] font-bold uppercase tracking-wider text-amber-300/75">
+                      Best
+                    </span>
+                    <span className="font-[family-name:var(--font-mono)] text-sm font-bold text-amber-300 tabular-nums">
+                      {hud.bestScore.toLocaleString()}
+                    </span>
                   </div>
                 </div>
-                <div className="h-7 w-[1px] bg-white/15" />
-                <div>
-                  <div className="text-[10px] font-bold tracking-[0.18em] uppercase text-white/60">
-                    Dist
+
+                {/* Thin Nitro Charge Bar + Combo Badge */}
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/50 backdrop-blur-md border border-white/12">
+                    <Zap className={`w-3 h-3 ${hud.isNitroActive ? "text-[#38bdf8] fill-current" : "text-[#00a2ff]"}`} />
+                    <div className="w-20 h-1.5 rounded-full bg-white/15 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-75 ${
+                          hud.isNitroActive
+                            ? "bg-gradient-to-r from-[#00a2ff] via-cyan-300 to-white"
+                            : "bg-gradient-to-r from-blue-600 to-[#00a2ff]"
+                        }`}
+                        style={{ width: `${hud.nitro}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="font-[family-name:var(--font-mono)] text-lg sm:text-xl font-bold leading-none text-[#7dd3fc]">
-                    {hud.distanceM.toLocaleString()}
-                    <span className="text-xs font-semibold text-white/65 ml-0.5">m</span>
-                  </div>
+                  {hud.combo > 1 && (
+                    <div className="flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#00a2ff]/90 text-white text-[10px] font-black italic shadow-[0_0_16px_rgba(0,162,255,0.6)]">
+                      <Flame className="w-3 h-3 fill-current" />
+                      <span>x{hud.combo}</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {/* Active Combo Multiplier Badge */}
-              {hud.combo > 1 && (
-                <div className="w-fit flex flex-col gap-1 px-3 py-1 rounded-xl bg-[#00a2ff]/90 text-white shadow-[0_0_20px_rgba(0,162,255,0.55)]">
-                  <div className="flex items-center gap-1 text-xs font-black italic tracking-wider">
-                    <Flame className="w-3.5 h-3.5 fill-current" />
-                    <span>COMBO x{hud.combo}</span>
+              {/* Mobile Top-Right: Auto-Gas Pill, Mute & Pause */}
+              <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleAutoGasToggle}
+                  aria-pressed={hud.autoGas}
+                  aria-label="Toggle auto-gas"
+                  className={`flex items-center gap-1 px-2.5 py-2 rounded-xl border text-[10px] font-black uppercase tracking-wider backdrop-blur-md transition cursor-pointer ${
+                    hud.autoGas
+                      ? "bg-emerald-500/85 border-emerald-200 text-white shadow-[0_0_16px_rgba(16,185,129,0.55)]"
+                      : "bg-black/50 border-white/15 text-white/75"
+                  }`}
+                >
+                  <Gauge className="w-3.5 h-3.5" />
+                  <span>{hud.autoGas ? "AVTO" : "GAZ"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleMuteToggle}
+                  aria-label={muted ? "Unmute sound" : "Mute sound"}
+                  className="p-2 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-white cursor-pointer"
+                >
+                  {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePauseToggle}
+                  aria-label="Pause game"
+                  className="p-2 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-white cursor-pointer"
+                >
+                  <Pause className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-start justify-between gap-2">
+              {/* Score + Distance + Combo */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-3 px-3.5 py-2 rounded-2xl bg-black/50 backdrop-blur-md border border-white/12 shadow-lg">
+                  <div>
+                    <div className="text-[10px] font-bold tracking-[0.18em] uppercase text-white/60">
+                      Score
+                    </div>
+                    <div className="font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-extrabold leading-none text-white">
+                      {hud.score.toLocaleString()}
+                    </div>
                   </div>
-                  <div className="w-24 h-1 rounded-full bg-black/25 overflow-hidden">
-                    <div
-                      className="h-full bg-white"
-                      style={{ width: `${hud.comboTimer * 100}%` }}
-                    />
+                  <div className="h-7 w-[1px] bg-white/15" />
+                  <div>
+                    <div className="text-[10px] font-bold tracking-[0.18em] uppercase text-white/60">
+                      Dist
+                    </div>
+                    <div className="font-[family-name:var(--font-mono)] text-lg sm:text-xl font-bold leading-none text-[#7dd3fc]">
+                      {hud.distanceM.toLocaleString()}
+                      <span className="text-xs font-semibold text-white/65 ml-0.5">m</span>
+                    </div>
                   </div>
                 </div>
-              )}
-            </div>
 
-            {/* Pause & Audio Buttons */}
-            <div className="pointer-events-auto flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleMuteToggle}
-                aria-label={muted ? "Unmute sound" : "Mute sound"}
-                className="p-2.5 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-white hover:bg-white/20 transition cursor-pointer"
-              >
-                {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
-              </button>
-              <button
-                type="button"
-                onClick={handlePauseToggle}
-                aria-label="Pause game"
-                className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-white font-bold text-xs uppercase tracking-wider hover:bg-white/20 transition cursor-pointer"
-              >
-                <Pause className="w-4 h-4" />
-                <span className="hidden sm:inline">Pause</span>
-              </button>
+                {/* Active Combo Multiplier Badge */}
+                {hud.combo > 1 && (
+                  <div className="w-fit flex flex-col gap-1 px-3 py-1 rounded-xl bg-[#00a2ff]/90 text-white shadow-[0_0_20px_rgba(0,162,255,0.55)]">
+                    <div className="flex items-center gap-1 text-xs font-black italic tracking-wider">
+                      <Flame className="w-3.5 h-3.5 fill-current" />
+                      <span>COMBO x{hud.combo}</span>
+                    </div>
+                    <div className="w-24 h-1 rounded-full bg-black/25 overflow-hidden">
+                      <div
+                        className="h-full bg-white"
+                        style={{ width: `${hud.comboTimer * 100}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Pause & Audio Buttons */}
+              <div className="pointer-events-auto flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleMuteToggle}
+                  aria-label={muted ? "Unmute sound" : "Mute sound"}
+                  className="p-2.5 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-white hover:bg-white/20 transition cursor-pointer"
+                >
+                  {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePauseToggle}
+                  aria-label="Pause game"
+                  className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-white font-bold text-xs uppercase tracking-wider hover:bg-white/20 transition cursor-pointer"
+                >
+                  <Pause className="w-4 h-4" />
+                  <span className="hidden sm:inline">Pause</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Near-Miss Floating Popups */}
           <div className="pointer-events-none absolute top-[22%] left-1/2 -translate-x-1/2 w-full flex flex-col items-center">
@@ -710,130 +944,197 @@ export default function RacingGooGame() {
             ))}
           </div>
 
-          {/* Bottom Telemetry: Digital Speedometer + Nitro Bar */}
-          <div
-            className={`flex flex-col items-center ${
-              isTouchDevice ? "mb-[116px] sm:mb-24" : "mb-1"
-            }`}
-          >
-            <div className="flex flex-col items-center gap-2 px-5 py-2.5 rounded-2xl bg-black/55 backdrop-blur-md border border-white/15 shadow-2xl min-w-[200px] sm:min-w-[250px]">
-              {/* Digital Speedometer */}
-              <div className="flex items-baseline gap-1.5">
-                <Gauge className="w-4 h-4 text-[#00a2ff] self-center mr-0.5" />
-                <span
-                  className={`font-[family-name:var(--font-mono)] text-3xl sm:text-4xl font-extrabold leading-none tabular-nums tracking-tight ${
-                    hud.isNitroActive ? "text-[#38bdf8]" : "text-white"
-                  }`}
-                >
-                  {String(hud.speedKmh).padStart(3, "0")}
-                </span>
-                <span className="text-[11px] font-bold tracking-widest uppercase text-white/60">
-                  KM/H
-                </span>
-              </div>
-
-              {/* Nitro Boost Bar */}
-              <div className="w-full flex items-center gap-2">
-                <Zap
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    hud.isNitroActive
-                      ? "text-[#38bdf8] fill-current"
-                      : "text-[#00a2ff]"
-                  }`}
-                />
-                <div
-                  className={`flex-1 h-2.5 rounded-full bg-white/15 overflow-hidden border border-white/10 ${
-                    hud.isNitroActive ? "animate-nitro-pulse" : ""
-                  }`}
-                >
-                  <div
-                    className={`h-full rounded-full transition-all duration-75 ${
-                      hud.isNitroActive
-                        ? "bg-gradient-to-r from-[#00a2ff] via-cyan-300 to-white"
-                        : "bg-gradient-to-r from-blue-600 to-[#00a2ff]"
+          {/* Bottom Telemetry: Desktop Only (Mobile uses sleek compact top pill so highway & controls stay unobstructed) */}
+          {!isMobile && (
+            <div className="flex flex-col items-center mb-1">
+              <div className="flex flex-col items-center gap-2 px-5 py-2.5 rounded-2xl bg-black/55 backdrop-blur-md border border-white/15 shadow-2xl min-w-[200px] sm:min-w-[250px]">
+                {/* Digital Speedometer */}
+                <div className="flex items-baseline gap-1.5">
+                  <Gauge className="w-4 h-4 text-[#00a2ff] self-center mr-0.5" />
+                  <span
+                    className={`font-[family-name:var(--font-mono)] text-3xl sm:text-4xl font-extrabold leading-none tabular-nums tracking-tight ${
+                      hud.isNitroActive ? "text-[#38bdf8]" : "text-white"
                     }`}
-                    style={{ width: `${hud.nitro}%` }}
-                  />
+                  >
+                    {String(hud.speedKmh).padStart(3, "0")}
+                  </span>
+                  <span className="text-[11px] font-bold tracking-widest uppercase text-white/60">
+                    KM/H
+                  </span>
                 </div>
-                <span className="font-[family-name:var(--font-mono)] text-[10px] font-bold text-white/70 w-7 text-right">
-                  {hud.nitro}%
-                </span>
-              </div>
 
-              {/* Subtle HUD Horn Indicator Pulse when Honking */}
-              {hud.isHornActive && (
-                <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-300 text-[10px] font-black tracking-widest uppercase animate-pulse">
-                  <Megaphone className="w-3 h-3" />
-                  <span>SIGNAL</span>
+                {/* Nitro Boost Bar */}
+                <div className="w-full flex items-center gap-2">
+                  <Zap
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      hud.isNitroActive
+                        ? "text-[#38bdf8] fill-current"
+                        : "text-[#00a2ff]"
+                    }`}
+                  />
+                  <div
+                    className={`flex-1 h-2.5 rounded-full bg-white/15 overflow-hidden border border-white/10 ${
+                      hud.isNitroActive ? "animate-nitro-pulse" : ""
+                    }`}
+                  >
+                    <div
+                      className={`h-full rounded-full transition-all duration-75 ${
+                        hud.isNitroActive
+                          ? "bg-gradient-to-r from-[#00a2ff] via-cyan-300 to-white"
+                          : "bg-gradient-to-r from-blue-600 to-[#00a2ff]"
+                      }`}
+                      style={{ width: `${hud.nitro}%` }}
+                    />
+                  </div>
+                  <span className="font-[family-name:var(--font-mono)] text-[10px] font-bold text-white/70 w-7 text-right">
+                    {hud.nitro}%
+                  </span>
                 </div>
-              )}
+
+                {/* Subtle HUD Horn Indicator Pulse when Honking */}
+                {hud.isHornActive && (
+                  <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-300 text-[10px] font-black tracking-widest uppercase animate-pulse">
+                    <Megaphone className="w-3 h-3" />
+                    <span>SIGNAL</span>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
-      {/* ===================== MOBILE TOUCH CONTROLS ===================== */}
-      {hud.phase === "playing" && isTouchDevice && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-30 flex items-end justify-between px-4 pb-5 pt-2">
-          {/* Bottom-Left: Steering Left / Right */}
-          <div className="pointer-events-auto flex items-center gap-3">
-            <button
-              type="button"
-              aria-label="Steer left"
-              {...touchBtnHandlers("left")}
-              className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-black/50 backdrop-blur-md border-2 border-white/25 text-white flex items-center justify-center active:bg-[#00a2ff] active:border-white active:scale-95 transition-transform"
-            >
-              <ChevronLeft className="w-9 h-9" />
-            </button>
-            <button
-              type="button"
-              aria-label="Steer right"
-              {...touchBtnHandlers("right")}
-              className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-black/50 backdrop-blur-md border-2 border-white/25 text-white flex items-center justify-center active:bg-[#00a2ff] active:border-white active:scale-95 transition-transform"
-            >
-              <ChevronRight className="w-9 h-9" />
-            </button>
-          </div>
-
-          {/* Bottom-Right: Horn + Nitro + Brake + Gas */}
-          <div className="pointer-events-auto flex flex-col items-end gap-2">
-            <button
-              type="button"
-              aria-label="Car horn"
-              {...hornTouchHandlers}
-              className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl backdrop-blur-md border-2 flex items-center justify-center transition-all ${
-                hud.isHornActive
-                  ? "bg-amber-400 border-white text-slate-950 scale-95 shadow-[0_0_24px_rgba(251,191,36,0.9)]"
-                  : "bg-black/55 border-amber-400/55 text-amber-300 active:bg-amber-400 active:text-slate-950"
+      {/* ===================== TRUE MULTI-TOUCH MOBILE RACING CONTROLS ===================== */}
+      {hud.phase === "playing" && isMobile && (
+        <div
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-30 flex items-end justify-between select-none touch-none"
+          style={{
+            paddingBottom: "max(14px, env(safe-area-inset-bottom))",
+            paddingLeft: "max(14px, env(safe-area-inset-left))",
+            paddingRight: "max(14px, env(safe-area-inset-right))",
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {/* Bottom-Left Thumb Zone: Slide-Friendly Steering Pad */}
+          <div
+            ref={steerPadRef}
+            {...steerPadHandlers}
+            role="group"
+            aria-label="Steering controls"
+            className="pointer-events-auto flex items-center gap-2.5 touch-none select-none"
+            style={{ touchAction: "none" }}
+          >
+            <div
+              aria-hidden="true"
+              className={`rounded-2xl backdrop-blur-md border-2 flex items-center justify-center transition-all duration-75 ${
+                isPortrait ? "w-[68px] h-[68px]" : "w-[78px] h-[78px]"
+              } ${
+                steerActive === "left"
+                  ? "bg-[#00a2ff]/85 border-white text-white scale-95 shadow-[0_0_26px_rgba(0,162,255,0.85)]"
+                  : "bg-black/48 border-white/25 text-white/95 shadow-xl"
               }`}
             >
-              <Megaphone className={`w-5 h-5 ${hud.isHornActive ? "animate-pulse" : ""}`} />
-            </button>
-            <div className="flex items-end gap-2.5">
+              <ChevronLeft className="w-9 h-9 -ml-0.5 pointer-events-none" />
+            </div>
+            <div
+              aria-hidden="true"
+              className={`rounded-2xl backdrop-blur-md border-2 flex items-center justify-center transition-all duration-75 ${
+                isPortrait ? "w-[68px] h-[68px]" : "w-[78px] h-[78px]"
+              } ${
+                steerActive === "right"
+                  ? "bg-[#00a2ff]/85 border-white text-white scale-95 shadow-[0_0_26px_rgba(0,162,255,0.85)]"
+                  : "bg-black/48 border-white/25 text-white/95 shadow-xl"
+              }`}
+            >
+              <ChevronRight className="w-9 h-9 ml-0.5 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Bottom-Right Thumb Zone: Horn + Nitro above Brake + Tall Gas Pedals */}
+          <div className="pointer-events-auto flex flex-col items-end gap-2.5 touch-none select-none">
+            {/* Compact Circular Horn & Nitro Row */}
+            <div className="flex items-center gap-2.5 mr-0.5">
               <button
                 type="button"
                 aria-label="Nitro boost"
-                {...touchBtnHandlers("nitro")}
-                className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-[#00a2ff]/80 backdrop-blur-md border-2 border-[#7dd3fc] text-white flex flex-col items-center justify-center font-black text-[10px] tracking-wider shadow-[0_0_20px_rgba(0,162,255,0.5)] active:bg-white active:text-[#00a2ff] active:scale-95 transition-transform"
+                {...nitroTouchHandlers}
+                className={`rounded-full backdrop-blur-md border-2 flex items-center justify-center transition-all duration-75 ${
+                  isPortrait ? "w-12 h-12" : "w-14 h-14"
+                } ${
+                  nitroActiveBtn || hud.isNitroActive
+                    ? "bg-[#00a2ff] border-white text-white scale-95 shadow-[0_0_26px_rgba(56,189,248,0.95)]"
+                    : "bg-black/50 border-[#38bdf8]/65 text-[#38bdf8] shadow-lg"
+                }`}
               >
-                <Zap className="w-5 h-5 fill-current" />
-                <span>NOS</span>
+                <Zap className="w-5 h-5 fill-current pointer-events-none" />
               </button>
               <button
                 type="button"
-                aria-label="Brake"
-                {...touchBtnHandlers("down")}
-                className="w-14 h-16 sm:w-16 sm:h-20 rounded-2xl bg-red-600/75 backdrop-blur-md border-2 border-red-300/60 text-white flex items-center justify-center font-black text-[11px] tracking-wider uppercase active:bg-red-500 active:scale-95 transition-transform"
+                aria-label="Signal horn"
+                {...hornTouchHandlers}
+                className={`rounded-full backdrop-blur-md border-2 flex items-center justify-center transition-all duration-75 ${
+                  isPortrait ? "w-12 h-12" : "w-14 h-14"
+                } ${
+                  hud.isHornActive
+                    ? "bg-amber-400 border-white text-slate-950 scale-95 shadow-[0_0_26px_rgba(251,191,36,0.95)]"
+                    : "bg-black/50 border-amber-400/60 text-amber-300 shadow-lg"
+                }`}
               >
-                BRK
+                <Megaphone
+                  className={`w-5 h-5 pointer-events-none ${hud.isHornActive ? "animate-pulse" : ""}`}
+                />
               </button>
+            </div>
+
+            {/* Realistic Vertical Brake & Gas Pedals */}
+            <div className="flex items-end gap-2.5">
+              {/* Brake Pedal (TORMOZ) */}
               <button
                 type="button"
-                aria-label="Accelerate"
-                {...touchBtnHandlers("up")}
-                className="w-16 h-20 sm:w-20 sm:h-24 rounded-2xl bg-white/90 backdrop-blur-md border-2 border-white text-slate-950 flex items-center justify-center font-black text-xs tracking-wider uppercase shadow-xl active:bg-[#00a2ff] active:text-white active:scale-95 transition-transform"
+                aria-label="Brake pedal"
+                {...brakeTouchHandlers}
+                className={`rounded-2xl backdrop-blur-md border-2 flex flex-col items-center justify-between py-2.5 px-1.5 transition-all duration-75 ${
+                  isPortrait ? "w-[60px] h-[88px]" : "w-[68px] h-[98px]"
+                } ${
+                  brakeActive
+                    ? "bg-red-600/90 border-red-200 text-white scale-95 shadow-[0_0_26px_rgba(239,68,68,0.85)]"
+                    : "bg-black/52 border-red-400/55 text-red-200 shadow-xl"
+                }`}
               >
-                GAS
+                <div className="w-full flex flex-col gap-1.5 px-1.5 pointer-events-none">
+                  <span className="h-[3px] w-full rounded-full bg-current opacity-40" />
+                  <span className="h-[3px] w-full rounded-full bg-current opacity-40" />
+                  <span className="h-[3px] w-full rounded-full bg-current opacity-40" />
+                </div>
+                <span className="text-[9px] font-black tracking-wider uppercase pointer-events-none">
+                  TORMOZ
+                </span>
+              </button>
+
+              {/* Gas Pedal (GAZ) */}
+              <button
+                type="button"
+                aria-label="Gas pedal"
+                {...gasTouchHandlers}
+                className={`rounded-2xl backdrop-blur-md border-2 flex flex-col items-center justify-between py-3 px-1.5 transition-all duration-75 ${
+                  isPortrait ? "w-[68px] h-[116px]" : "w-[76px] h-[128px]"
+                } ${
+                  gasActive
+                    ? "bg-gradient-to-b from-emerald-400 to-[#00a2ff] border-white text-slate-950 scale-95 shadow-[0_0_30px_rgba(16,185,129,0.85)]"
+                    : hud.autoGas
+                    ? "bg-emerald-950/65 border-emerald-400/65 text-emerald-200 shadow-xl"
+                    : "bg-black/55 border-emerald-300/60 text-emerald-200 shadow-xl"
+                }`}
+              >
+                <div className="w-full flex flex-col gap-2 px-1.5 pointer-events-none">
+                  <span className="h-[3.5px] w-full rounded-full bg-current opacity-45" />
+                  <span className="h-[3.5px] w-full rounded-full bg-current opacity-45" />
+                  <span className="h-[3.5px] w-full rounded-full bg-current opacity-45" />
+                  <span className="h-[3.5px] w-full rounded-full bg-current opacity-45" />
+                </div>
+                <span className="text-[11px] font-black tracking-widest uppercase pointer-events-none">
+                  {hud.autoGas && !gasActive ? "AVTO" : "GAZ"}
+                </span>
               </button>
             </div>
           </div>
@@ -868,6 +1169,32 @@ export default function RacingGooGame() {
                 );
               })}
             </div>
+
+            {/* Auto-Gas (AVTO-GAZ) Toggle Pill */}
+            <button
+              type="button"
+              onClick={handleAutoGasToggle}
+              aria-pressed={hud.autoGas}
+              className={`w-full py-2.5 px-4 rounded-xl border text-xs font-black tracking-wider uppercase flex items-center justify-between transition cursor-pointer ${
+                hud.autoGas
+                  ? "bg-emerald-500/20 border-emerald-400/60 text-emerald-200"
+                  : "bg-white/5 border-white/10 text-white/75 hover:bg-white/10"
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Gauge className="w-4 h-4" />
+                <span>AVTO-GAZ</span>
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                  hud.autoGas
+                    ? "bg-emerald-400 text-slate-950"
+                    : "bg-white/15 text-white/70"
+                }`}
+              >
+                {hud.autoGas ? "ON" : "OFF"}
+              </span>
+            </button>
 
             <div className="flex flex-col gap-2.5 w-full mt-1">
               <button
@@ -953,18 +1280,18 @@ export default function RacingGooGame() {
               <button
                 type="button"
                 onClick={handlePlay}
-                className="w-full py-3.5 rounded-2xl bg-white text-black font-black italic text-lg tracking-wider uppercase flex items-center justify-center gap-2 hover:bg-[#00a2ff] hover:text-white transition shadow-[0_0_24px_rgba(0,162,255,0.45)] cursor-pointer"
+                className="w-full py-3.5 rounded-2xl bg-white text-black font-black italic text-lg tracking-wider uppercase flex items-center justify-center gap-2 hover:bg-[#00a2ff] hover:text-white transition shadow-[0_0_24px_rgba(0,162,255,0.45)] cursor-pointer active:scale-95"
               >
                 <RotateCcw className="w-5 h-5" />
-                Play Again
+                {isMobile ? "QAYTA O'YNASH" : "Play Again"}
               </button>
               <button
                 type="button"
                 onClick={handleMenu}
-                className="w-full py-2.5 rounded-xl bg-white/5 border border-white/10 text-white/85 font-bold text-sm tracking-wider uppercase flex items-center justify-center gap-2 hover:bg-white/15 transition cursor-pointer"
+                className="w-full py-3 rounded-xl bg-white/5 border border-white/10 text-white/85 font-bold text-sm tracking-wider uppercase flex items-center justify-center gap-2 hover:bg-white/15 transition cursor-pointer active:scale-95"
               >
                 <Home className="w-4 h-4" />
-                Start Screen
+                {isMobile ? "GARAJ" : "Start Screen"}
               </button>
             </div>
           </div>

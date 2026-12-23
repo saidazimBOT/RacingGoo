@@ -60,6 +60,7 @@ export interface HudSnapshot {
   nitro: number; // 0..100
   isNitroActive: boolean;
   isHornActive: boolean;
+  autoGas: boolean;
   crashFlash: number; // 0..1 brief red edge vignette & flash intensity on impact
   combo: number;
   comboTimer: number; // 0..1
@@ -82,4 +83,12 @@ export interface InputState {
   up: boolean;
   down: boolean;
   nitro: boolean;
+}
+
+export interface TouchInputState {
+  left?: boolean;
+  right?: boolean;
+  gas?: boolean;
+  brake?: boolean;
+  nitro?: boolean;
 }

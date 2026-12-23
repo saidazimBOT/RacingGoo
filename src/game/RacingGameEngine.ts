@@ -10,6 +10,7 @@ import {
   TrafficTemplate,
 } from "./carLoader";
 import {
+  AUTO_GAS_KEY,
   BENCH_OFFSET_X,
   BENCH_PAIRS_PER_SIDE,
   BENCH_RECYCLE_BEHIND_Z,
@@ -18,6 +19,7 @@ import {
   BEST_SCORE_KEY,
   CRUISE_SPEED_MPS,
   DEFAULT_PLAYER_CAR_ID,
+  detectMobileMode,
   LANE_CENTERS,
   MIN_SPEED_MPS,
   NITRO_DRAIN_PER_SEC,
@@ -81,6 +83,7 @@ import {
   InputState,
   NearMissPopup,
   PlayerCarId,
+  TouchInputState,
   WeatherMode,
 } from "./types";
 
@@ -217,6 +220,10 @@ export class RacingGameEngine {
   private phase: GamePhase = "menu";
   private weather: WeatherMode = "sunny";
   private input: InputState = { left: false, right: false, up: false, down: false, nitro: false };
+  private isMobile = false;
+  private isPortrait = false;
+  private autoGas = false;
+  private hornAutoReleaseTimer: number | null = null;
   private speed = 20; // m/s
   private playerX = 1.8; // start neatly in inner-right lane
   private playerVelX = 0;
@@ -285,7 +292,7 @@ export class RacingGameEngine {
     this.container = container;
     this.callbacks = callbacks;
 
-    // Load best score, selected garage car & car tuning from localStorage
+    // Load best score, selected garage car, auto-gas preference & car tuning from localStorage
     try {
       const saved = window.localStorage.getItem(BEST_SCORE_KEY);
       if (saved) this.bestScore = Math.max(0, parseInt(saved, 10) || 0);
@@ -293,20 +300,28 @@ export class RacingGameEngine {
       if (savedCar && PLAYER_CARS.some((c) => c.id === savedCar)) {
         this.selectedCarId = savedCar as PlayerCarId;
       }
+      const savedAutoGas = window.localStorage.getItem(AUTO_GAS_KEY);
+      if (savedAutoGas === "1") {
+        this.autoGas = true;
+      }
     } catch {
       // ignore storage errors in restricted iframes
     }
+    this.isMobile = detectMobileMode();
+    const initW = container.clientWidth || window.innerWidth;
+    const initH = Math.max(1, container.clientHeight || window.innerHeight);
+    this.isPortrait = initH > initW;
     this.tuning = loadTuning();
     this.audio.setExhaustLevel(this.tuning.exhaustLevel);
 
-    // High-FPS WebGL renderer configuration
+    // High-FPS WebGL renderer configuration (capped DPR on mobile GPUs to prevent overheating)
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: "high-performance",
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
+    this.renderer.setSize(initW, initH);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -319,8 +334,9 @@ export class RacingGameEngine {
     this.fog = new THREE.Fog(0xc2def7, 110, 420);
     this.scene.fog = this.fog;
 
-    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(58, aspect, 0.2, 520);
+    const aspect = initW / initH;
+    this.currentFov = this.computeBasePlayingFov(aspect);
+    this.camera = new THREE.PerspectiveCamera(this.currentFov, aspect, 0.2, 520);
     this.camera.position.set(5.6, 2.7, 7.6);
 
     // Build scene components immediately so the live 3D highway shows before models finish loading
@@ -332,8 +348,10 @@ export class RacingGameEngine {
     this.scene.add(this.blinkerBounceLight);
     this.applyWeather(this.weather);
 
-    // Handle responsive resize (desktop, mobile, iframe resize)
+    // Handle responsive resize, orientation change, and tab visibility (desktop, mobile, iframe)
     window.addEventListener("resize", this.handleResize);
+    window.addEventListener("orientationchange", this.handleResize);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(this.handleResize);
       this.resizeObserver.observe(container);
@@ -513,7 +531,8 @@ export class RacingGameEngine {
     this.sunLight = new THREE.DirectionalLight(0xfff4d6, 2.3);
     this.sunLight.position.set(55, 85, 45);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    const shadowSize = this.isMobile ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
     this.sunLight.shadow.camera.near = 10;
     this.sunLight.shadow.camera.far = 220;
     const d = 48;
@@ -832,8 +851,8 @@ export class RacingGameEngine {
   }
 
   private initWeatherParticles(): void {
-    // 1. Rain streaks particle system (fast 3D LineSegments)
-    const rainCount = 950;
+    // 1. Rain streaks particle system (fast 3D LineSegments; lighter count on mobile)
+    const rainCount = this.isMobile ? 520 : 950;
     this.rainPositions = new Float32Array(rainCount * 6); // 2 vertices per streak
     for (let i = 0; i < rainCount; i++) {
       const x = (Math.random() - 0.5) * 58;
@@ -860,8 +879,8 @@ export class RacingGameEngine {
     this.rainLines.visible = false;
     this.scene.add(this.rainLines);
 
-    // 2. Gently falling 3D snow particles
-    const snowCount = 900;
+    // 2. Gently falling 3D snow particles (lighter count on mobile)
+    const snowCount = this.isMobile ? 500 : 900;
     this.snowPositions = new Float32Array(snowCount * 3);
     this.snowDrift = new Float32Array(snowCount);
     for (let i = 0; i < snowCount; i++) {
@@ -1190,6 +1209,7 @@ export class RacingGameEngine {
     this.cameraShake = 0;
     this.crashTimer = 0;
     this.crashRealTime = 0;
+    this.resetInputs();
     this.resetCrashParticles();
     this.spawnCooldown = 0.25;
 
@@ -1210,7 +1230,7 @@ export class RacingGameEngine {
   public pauseGame(): void {
     if (this.phase === "playing") {
       this.phase = "paused";
-      this.stopHorn();
+      this.resetInputs();
       this.audio.updateEngine(0, false, false);
       this.emitHud();
     }
@@ -1232,7 +1252,7 @@ export class RacingGameEngine {
     this.steerAngle = 0;
     this.bodyRoll = 0;
     this.isNitroActive = false;
-    this.stopHorn();
+    this.resetInputs();
     this.cameraShake = 0;
     this.crashTimer = 0;
     this.crashRealTime = 0;
@@ -1253,6 +1273,54 @@ export class RacingGameEngine {
 
   public setInput(partial: Partial<InputState>): void {
     Object.assign(this.input, partial);
+  }
+
+  public setTouchInput(partial: TouchInputState): void {
+    if (partial.left !== undefined) this.input.left = partial.left;
+    if (partial.right !== undefined) this.input.right = partial.right;
+    if (partial.gas !== undefined) this.input.up = partial.gas;
+    if (partial.brake !== undefined) this.input.down = partial.brake;
+    if (partial.nitro !== undefined) this.input.nitro = partial.nitro;
+  }
+
+  public resetInputs(): void {
+    this.input.left = false;
+    this.input.right = false;
+    this.input.up = false;
+    this.input.down = false;
+    this.input.nitro = false;
+    this.isNitroActive = false;
+    this.stopHorn();
+  }
+
+  public unlockAudio(): void {
+    this.audio.unlock();
+  }
+
+  public setAutoGas(enabled: boolean): void {
+    this.autoGas = enabled;
+    try {
+      window.localStorage.setItem(AUTO_GAS_KEY, enabled ? "1" : "0");
+    } catch {
+      // ignore storage errors in restricted iframes
+    }
+    this.emitHud();
+  }
+
+  public getAutoGas(): boolean {
+    return this.autoGas;
+  }
+
+  public triggerHorn(): void {
+    if (this.phase !== "playing" && this.phase !== "menu") return;
+    this.startHorn();
+    if (this.hornAutoReleaseTimer !== null) {
+      window.clearTimeout(this.hornAutoReleaseTimer);
+    }
+    this.hornAutoReleaseTimer = window.setTimeout(() => {
+      this.hornAutoReleaseTimer = null;
+      this.stopHorn();
+    }, 320);
   }
 
   public setMuted(muted: boolean): void {
@@ -1433,12 +1501,41 @@ export class RacingGameEngine {
     }
   }
 
+  private getPortraitBlend(aspect: number): number {
+    // 0 on landscape/desktop (aspect >= 1.2), 1 on portrait phone (aspect <= 0.85)
+    if (aspect >= 1.2) return 0;
+    if (aspect <= 0.85) return 1;
+    const t = (1.2 - aspect) / (1.2 - 0.85);
+    return t * t * (3 - 2 * t);
+  }
+
+  private computeBasePlayingFov(aspect: number): number {
+    // Keep desktop exact at 58°, widen smoothly to ~76° on portrait phones so all 4 lanes stay visible
+    return 58 + this.getPortraitBlend(aspect) * 18;
+  }
+
   private handleResize = (): void => {
     const w = this.container.clientWidth || window.innerWidth;
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.isMobile = detectMobileMode();
+    this.isPortrait = h > w;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.resetInputs();
+      if (this.phase === "playing") {
+        this.pauseGame();
+      } else {
+        this.audio.updateEngine(0, false, false);
+      }
+    } else {
+      this.lastTime = performance.now();
+    }
   };
 
   private emitHud(): void {
@@ -1453,6 +1550,7 @@ export class RacingGameEngine {
       nitro: Math.round(this.nitro),
       isNitroActive: this.isNitroActive,
       isHornActive: this.isHornActive,
+      autoGas: this.autoGas,
       crashFlash: this.crashFlash,
       combo: this.combo,
       comboTimer: this.combo > 1 ? Math.max(0, this.comboTimeLeft / this.comboDuration) : 0,
@@ -1526,12 +1624,13 @@ export class RacingGameEngine {
       }
     }
 
-    // Slow dramatic hero orbit around the player's Lamborghini Aventador
+    // Slow dramatic hero orbit around the player's car (pulls back slightly on portrait phones)
     this.orbitAngle += dt * (this.tuningMode ? 0.34 : 0.24);
-    const radius = this.tuningMode ? 6.15 : 6.9;
+    const portraitBlend = this.getPortraitBlend(this.camera.aspect);
+    const radius = (this.tuningMode ? 6.15 : 6.9) + portraitBlend * (this.tuningMode ? 1.9 : 2.5);
     const camX = this.playerX + Math.sin(this.orbitAngle) * radius;
     const camZ = Math.cos(this.orbitAngle) * radius * 0.96 + 0.6;
-    const camY = (this.tuningMode ? 1.85 : 2.15) + Math.sin(this.orbitAngle * 1.4) * 0.28;
+    const camY = (this.tuningMode ? 1.85 : 2.15) + portraitBlend * 0.45 + Math.sin(this.orbitAngle * 1.4) * 0.28;
     this.camera.position.lerp(this.tmpVec.set(camX, camY, camZ), Math.min(1, dt * 4));
     // Shift look target slightly when Tuning panel is open so the car stays unobstructed
     const isDesktop = (this.container.clientWidth || window.innerWidth) >= 768;
@@ -1582,7 +1681,7 @@ export class RacingGameEngine {
       }
     }
 
-    const targetFov = 50;
+    const targetFov = 50 + portraitBlend * 10;
     if (Math.abs(this.currentFov - targetFov) > 0.05) {
       this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 4);
       this.camera.fov = this.currentFov;
@@ -1619,12 +1718,13 @@ export class RacingGameEngine {
       ? engineSpec.nitroMaxSpeedMps + difficultyBoost * 0.6
       : baseMax;
 
+    const gasPressed = this.input.up || (this.autoGas && !this.input.down);
     if (this.isNitroActive) {
       this.speed += (targetMax - this.speed) * Math.min(1, dt * 3.4 * engineSpec.nitroAccelMultiplier);
-    } else if (this.input.up) {
-      this.speed += 28 * engineSpec.accelMultiplier * dt;
     } else if (this.input.down) {
       this.speed -= 42 * dt;
+    } else if (gasPressed) {
+      this.speed += 28 * engineSpec.accelMultiplier * dt;
     } else {
       // Gentle cruising inertia toward dynamic floor so traffic always feels exciting
       const cruiseTarget = Math.min(baseMax * 0.62, CRUISE_SPEED_MPS + 12 + difficultyBoost * 0.5);
@@ -1692,8 +1792,11 @@ export class RacingGameEngine {
       this.isNitroActive
     );
 
-    // Chase camera with dynamic FOV zoom during high speed & Nitro boost
-    const targetFov = 58 + ((this.speed - CRUISE_SPEED_MPS) / (engineSpec.maxSpeedMps - CRUISE_SPEED_MPS)) * 11 + (this.isNitroActive ? 14 : 0);
+    // Adaptive chase camera FOV & pullback (unchanged on desktop/landscape, wider & higher on portrait phones)
+    const portraitBlend = this.getPortraitBlend(this.camera.aspect);
+    const baseFov = this.computeBasePlayingFov(this.camera.aspect);
+    const speedRatio = (this.speed - CRUISE_SPEED_MPS) / (engineSpec.maxSpeedMps - CRUISE_SPEED_MPS);
+    const targetFov = baseFov + speedRatio * (11 - portraitBlend * 3) + (this.isNitroActive ? 14 - portraitBlend * 6 : 0);
     this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 6);
     this.camera.fov = this.currentFov;
     this.camera.updateProjectionMatrix();
@@ -1703,13 +1806,13 @@ export class RacingGameEngine {
     const sy = (Math.random() - 0.5) * shakeMag;
     this.cameraShake = Math.max(0, this.cameraShake - dt * 2.5);
 
-    const desiredCamX = this.playerX * 0.72 + sx;
-    const desiredCamY = 2.75 + (this.isNitroActive ? -0.18 : 0) + sy;
-    const desiredCamZ = 6.9 + (this.isNitroActive ? 0.85 : 0);
+    const desiredCamX = this.playerX * (0.72 + portraitBlend * 0.08) + sx;
+    const desiredCamY = 2.75 + portraitBlend * 0.85 + (this.isNitroActive ? -0.18 : 0) + sy;
+    const desiredCamZ = 6.9 + portraitBlend * 2.2 + (this.isNitroActive ? 0.85 : 0);
     this.camera.position.x += (desiredCamX - this.camera.position.x) * Math.min(1, dt * 10);
     this.camera.position.y += (desiredCamY - this.camera.position.y) * Math.min(1, dt * 8);
     this.camera.position.z += (desiredCamZ - this.camera.position.z) * Math.min(1, dt * 8);
-    this.camera.lookAt(this.playerX * 0.88, 1.05, -16);
+    this.camera.lookAt(this.playerX * 0.88, 1.05 + portraitBlend * 0.25, -16 - portraitBlend * 4);
   }
 
   private updateCrashing(dt: number): void {
@@ -2255,8 +2358,7 @@ export class RacingGameEngine {
   private handleCrash(hitActor: TrafficActor): void {
     // Enter cinematic 'crashing' sequence instead of instantly freezing into Game Over
     this.phase = "crashing";
-    this.isNitroActive = false;
-    this.stopHorn();
+    this.resetInputs();
     this.cameraShake = 0.88;
     this.crashTimer = 0;
     this.crashRealTime = 0;
@@ -2422,7 +2524,13 @@ export class RacingGameEngine {
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
+    if (this.hornAutoReleaseTimer !== null) {
+      window.clearTimeout(this.hornAutoReleaseTimer);
+      this.hornAutoReleaseTimer = null;
+    }
     window.removeEventListener("resize", this.handleResize);
+    window.removeEventListener("orientationchange", this.handleResize);
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
     this.resizeObserver?.disconnect();
     this.audio.dispose();
     this.playerCars.forEach((car) => car.dispose());
