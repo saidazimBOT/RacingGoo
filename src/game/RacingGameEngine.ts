@@ -3,27 +3,42 @@ import { RacingAudio } from "./audio";
 import {
   assignRandomTrafficColor,
   createTrafficCarInstance,
-  loadPlayerCar,
+  loadPlayerCarByConfig,
   loadTrafficTemplate,
   NormalizedPlayerCar,
   NormalizedTrafficCar,
   TrafficTemplate,
 } from "./carLoader";
 import {
+  BENCH_OFFSET_X,
+  BENCH_PAIRS_PER_SIDE,
+  BENCH_RECYCLE_BEHIND_Z,
+  BENCH_SPACING_MAX,
+  BENCH_SPACING_MIN,
   BEST_SCORE_KEY,
   CRUISE_SPEED_MPS,
+  DEFAULT_PLAYER_CAR_ID,
   LANE_CENTERS,
-  MAX_SPEED_MPS,
   MIN_SPEED_MPS,
   NITRO_DRAIN_PER_SEC,
-  NITRO_MAX_SPEED_MPS,
   NITRO_NEAR_MISS_BONUS,
   NITRO_REFILL_PER_SEC,
+  PEDESTRIAN_LANE_INNER_X,
+  PEDESTRIAN_LANE_OUTER_X,
+  PEDESTRIAN_MIN_SPACING_Z,
+  PEDESTRIAN_RECYCLE_BEHIND_Z,
+  PEDESTRIAN_SPAWN_AHEAD_MAX_Z,
+  PEDESTRIAN_SPAWN_AHEAD_MIN_Z,
+  PEDESTRIAN_WALK_SPEED_MAX,
+  PEDESTRIAN_WALK_SPEED_MIN,
+  PEDESTRIANS_PER_SIDE,
+  PLAYER_CARS,
   PLAYER_MAX_X,
   RECYCLE_BEHIND_Z,
-  ROAD_WIDTH,
   SEGMENT_COUNT,
   SEGMENT_LENGTH,
+  SELECTED_CAR_KEY,
+  SIDEWALK_TOP_Y,
   SIDEWALK_WIDTH,
   SPEED_TO_KMH,
   TOTAL_ASPHALT_WIDTH,
@@ -36,6 +51,13 @@ import {
   WEATHER_CONFIGS,
 } from "./constants";
 import {
+  createBenchTrashcanPair,
+  createPedestrianInstance,
+  EnvironmentPropTemplates,
+  loadEnvironmentPropTemplates,
+  PedestrianInstance,
+} from "./environmentPropsLoader";
+import {
   BuildingFacadeSet,
   createBuildingFacades,
   createEnvironmentTexture,
@@ -45,23 +67,73 @@ import {
   createSoftGlowTexture,
   RoadTextures,
 } from "./textures";
-import { GamePhase, HudSnapshot, InputState, NearMissPopup, WeatherMode } from "./types";
+import {
+  DEFAULT_TUNING,
+  ENGINE_UPGRADES,
+  loadTuning,
+  saveTuning,
+} from "./tuning";
+import {
+  BlinkerMode,
+  CarTuningConfig,
+  GamePhase,
+  HudSnapshot,
+  InputState,
+  NearMissPopup,
+  PlayerCarId,
+  WeatherMode,
+} from "./types";
 
 interface RoadSegment {
   group: THREE.Group;
   z: number;
 }
 
+interface BenchPairActor {
+  group: THREE.Group;
+  side: -1 | 1;
+  z: number;
+}
+
+interface PedestrianActor {
+  instance: PedestrianInstance;
+  side: -1 | 1;
+  dirZ: -1 | 1;
+  x: number;
+  z: number;
+  walkSpeed: number;
+}
+
 interface TrafficActor {
   car: NormalizedTrafficCar;
   active: boolean;
-  lane: number;
+  laneIndex: number;
+  targetLaneIndex: number;
+  x: number;
   speed: number;
+  speedBoost: number;
   z: number;
   nearMissTriggered: boolean;
+  blinker: BlinkerMode;
+  blinkerTimer: number;
+  blinkerOffDelay: number;
+  hazardTimeLeft: number;
+  laneChangeDelay: number;
+  laneChangeProgress: number;
+  laneChangeDuration: number;
+  laneChangeStartX: number;
+  reactCooldown: number;
 }
 
 interface CrashParticle {
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+}
+
+interface CrashSmokeParticle {
   vx: number;
   vy: number;
   vz: number;
@@ -105,6 +177,9 @@ export class RacingGameEngine {
 
   // Pooled Environment
   private worldSegments: RoadSegment[] = [];
+  private envPropTemplates: EnvironmentPropTemplates | null = null;
+  private benchPairs: BenchPairActor[] = [];
+  private pedestrians: PedestrianActor[] = [];
 
   // Weather Particles
   private rainLines!: THREE.LineSegments;
@@ -113,16 +188,30 @@ export class RacingGameEngine {
   private snowPositions!: Float32Array;
   private snowDrift!: Float32Array;
 
-  // Crash Sparks Particle System
+  // Crash Sparks & Smoke Particle Systems (lightweight pools, zero floating box meshes)
   private sparkPoints!: THREE.Points;
   private sparkPositions!: Float32Array;
   private sparkData: CrashParticle[] = [];
+  private sparkCursor = 0;
   private sparksActive = false;
+  private smokePoints!: THREE.Points;
+  private smokePositions!: Float32Array;
+  private smokeData: CrashSmokeParticle[] = [];
+  private smokeCursor = 0;
+  private smokeActive = false;
+  private smokeEmitAcc = 0;
 
   // Cars
+  private playerCars = new Map<PlayerCarId, NormalizedPlayerCar>();
+  private selectedCarId: PlayerCarId = DEFAULT_PLAYER_CAR_ID;
   private playerCar: NormalizedPlayerCar | null = null;
+  private carSwitchTimer = 0;
+  private readonly carSwitchDuration = 0.28;
+  private carSwitchDir = 1;
   private trafficTemplate: TrafficTemplate | null = null;
   private trafficPool: TrafficActor[] = [];
+  // Single reused flush amber glow light for the nearest actively blinking traffic car (zero floating meshes!)
+  private blinkerBounceLight!: THREE.PointLight;
 
   // Game State
   private phase: GamePhase = "menu";
@@ -138,6 +227,8 @@ export class RacingGameEngine {
   private bestScore = 0;
   private nitro = 100;
   private isNitroActive = false;
+  private isHornActive = false;
+  private hornRetriggerTimer = 0;
   private combo = 1;
   private comboTimeLeft = 0;
   private readonly comboDuration = 4.2;
@@ -148,9 +239,32 @@ export class RacingGameEngine {
   private orbitAngle = 0.55;
   private cameraShake = 0;
   private crashTimer = 0;
+  private crashRealTime = 0;
+  private crashFlash = 0;
+  private crashSide = 1; // -1 hit left, +1 hit right
+  private hitActor: TrafficActor | null = null;
+  private hitCrashVx = 0;
+  private hitCrashFwdSpeed = 0;
+  private hitCrashY = 0;
+  private hitCrashVy = 0;
+  private hitCrashYaw = 0;
+  private hitCrashYawVel = 0;
+  private hitCrashPitch = 0;
+  private hitCrashRoll = 0;
+  private hitCrashGuardrailCooldown = 0;
+  private playerCrashVx = 0;
+  private playerCrashYaw = 0;
+  private playerCrashYawTarget = 0;
+  private playerCrashPitch = 0;
+  private playerCrashRoll = 0;
   private elapsedTime = 0;
   private currentFov = 58;
   private spawnCooldown = 0.4;
+
+  // Car Tuning
+  private tuning: CarTuningConfig = { ...DEFAULT_TUNING };
+  private tuningMode = false;
+  private revVisualTimer = 0;
 
   // Loading
   private loadingProgress = 0;
@@ -171,13 +285,19 @@ export class RacingGameEngine {
     this.container = container;
     this.callbacks = callbacks;
 
-    // Load best score from localStorage
+    // Load best score, selected garage car & car tuning from localStorage
     try {
       const saved = window.localStorage.getItem(BEST_SCORE_KEY);
       if (saved) this.bestScore = Math.max(0, parseInt(saved, 10) || 0);
+      const savedCar = window.localStorage.getItem(SELECTED_CAR_KEY);
+      if (savedCar && PLAYER_CARS.some((c) => c.id === savedCar)) {
+        this.selectedCarId = savedCar as PlayerCarId;
+      }
     } catch {
       // ignore storage errors in restricted iframes
     }
+    this.tuning = loadTuning();
+    this.audio.setExhaustLevel(this.tuning.exhaustLevel);
 
     // High-FPS WebGL renderer configuration
     this.renderer = new THREE.WebGLRenderer({
@@ -208,6 +328,8 @@ export class RacingGameEngine {
     this.initWorldSegments();
     this.initWeatherParticles();
     this.initCrashSparks();
+    this.blinkerBounceLight = new THREE.PointLight(0xff8c00, 0, 9.5, 2.0);
+    this.scene.add(this.blinkerBounceLight);
     this.applyWeather(this.weather);
 
     // Handle responsive resize (desktop, mobile, iframe resize)
@@ -228,29 +350,105 @@ export class RacingGameEngine {
 
   private async loadAssets(): Promise<void> {
     try {
-      let playerPct = 0;
+      const loadingManager = new THREE.LoadingManager();
+      let managerPct = 0;
+      const carProgress: Record<PlayerCarId, number> = {
+        lambo: 0,
+        car2: 0,
+        car3: 0,
+      };
+      const propProgress: Record<"bench" | "trashcan" | "pedestrian", number> = {
+        bench: 0,
+        trashcan: 0,
+        pedestrian: 0,
+      };
       let trafficPct = 0;
+      let stagePct = 0.08; // Initial engine/sky/world geometry ready
+
       const updatePct = () => {
-        this.loadingProgress = playerPct * 0.65 + trafficPct * 0.35;
+        // Combine real GLB byte downloads for all 3 player cars + traffic + bench/trashcan/pedestrian,
+        // THREE.LoadingManager ratio, and post-load stage
+        const downloadPct =
+          carProgress.lambo * 0.2 +
+          carProgress.car2 * 0.08 +
+          carProgress.car3 * 0.14 +
+          trafficPct * 0.18 +
+          propProgress.bench * 0.05 +
+          propProgress.trashcan * 0.07 +
+          propProgress.pedestrian * 0.28;
+        const blended = Math.max(stagePct, Math.min(0.95, 0.08 + downloadPct * 0.72 + managerPct * 0.12));
+        this.loadingProgress = Math.max(this.loadingProgress, blended);
         this.emitHud();
       };
 
-      const [playerCar, trafficTemplate] = await Promise.all([
-        loadPlayerCar((p) => {
-          playerPct = p;
+      loadingManager.onProgress = (_url, itemsLoaded, itemsTotal) => {
+        if (itemsTotal > 0) {
+          managerPct = Math.min(1, itemsLoaded / itemsTotal);
           updatePct();
-        }),
+        }
+      };
+
+      loadingManager.onError = (url) => {
+        console.warn(`[RacingGoo] LoadingManager failed to load resource: ${url}`);
+      };
+
+      updatePct();
+
+      // Preload ALL 3 player cars + traffic GTR + roadside props & pedestrian concurrently
+      // so < / > switching and LoadingSplash 0%–100% progress stay 100% real and smooth!
+      const [loadedCars, trafficTemplate, envProps] = await Promise.all([
+        Promise.all(
+          PLAYER_CARS.map((cfg) =>
+            loadPlayerCarByConfig(
+              cfg,
+              (p) => {
+                carProgress[cfg.id] = p;
+                updatePct();
+              },
+              loadingManager
+            )
+          )
+        ),
         loadTrafficTemplate((p) => {
           trafficPct = p;
+          updatePct();
+        }, loadingManager),
+        loadEnvironmentPropTemplates(loadingManager, (key, r) => {
+          propProgress[key] = r;
           updatePct();
         }),
       ]);
 
-      if (this.disposed) return;
+      if (this.disposed) {
+        loadedCars.forEach((c) => c.dispose());
+        envProps.dispose();
+        return;
+      }
 
-      this.playerCar = playerCar;
-      this.playerCar.root.position.set(this.playerX, 0, 0);
-      this.scene.add(this.playerCar.root);
+      this.envPropTemplates = envProps;
+      this.initRoadsideBenchesAndTrashcans(envProps);
+      this.initPedestrians(envProps);
+
+      stagePct = 0.86;
+      this.loadingProgress = Math.max(this.loadingProgress, stagePct);
+      this.emitHud();
+
+      this.playerCars.clear();
+      for (const car of loadedCars) {
+        car.root.position.set(this.playerX, 0, 0);
+        car.applyBodyColor(this.tuning.bodyColor);
+        car.applyWheelColor(this.tuning.wheelColor);
+        car.root.visible = car.id === this.selectedCarId;
+        this.scene.add(car.root);
+        this.playerCars.set(car.id, car);
+      }
+
+      this.playerCar =
+        this.playerCars.get(this.selectedCarId) ?? loadedCars[0] ?? null;
+      if (this.playerCar) {
+        this.selectedCarId = this.playerCar.id;
+        this.playerCar.root.visible = true;
+      }
 
       this.trafficTemplate = trafficTemplate;
       // Pre-allocate full traffic object pool (zero runtime cloning!)
@@ -261,19 +459,42 @@ export class RacingGameEngine {
         this.trafficPool.push({
           car,
           active: false,
-          lane: 0,
+          laneIndex: 0,
+          targetLaneIndex: 0,
+          x: LANE_CENTERS[0],
           speed: 20,
+          speedBoost: 0,
           z: 999,
           nearMissTriggered: false,
+          blinker: "none",
+          blinkerTimer: 0,
+          blinkerOffDelay: 0,
+          hazardTimeLeft: 0,
+          laneChangeDelay: 0,
+          laneChangeProgress: 0,
+          laneChangeDuration: 1.0,
+          laneChangeStartX: LANE_CENTERS[0],
+          reactCooldown: 0,
         });
       }
 
       // Seed a few stylish background traffic cars right away on the Start Screen
       this.seedInitialTraffic();
+      this.applyWeather(this.weather);
+
+      stagePct = 0.94;
+      this.loadingProgress = Math.max(this.loadingProgress, stagePct);
+      this.emitHud();
+
+      // Pre-compile WebGL shaders and settle GPU pipeline before revealing Start Screen
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch {
+        // non-fatal on older mobile GPUs
+      }
 
       this.modelsReady = true;
       this.loadingProgress = 1;
-      this.applyWeather(this.weather);
       this.emitHud();
     } catch (err) {
       if (this.disposed) return;
@@ -667,19 +888,20 @@ export class RacingGameEngine {
   }
 
   private initCrashSparks(): void {
-    const count = 90;
-    this.sparkPositions = new Float32Array(count * 3);
-    for (let i = 0; i < count; i++) {
-      this.sparkData.push({ vx: 0, vy: 0, vz: 0, life: 0, maxLife: 1 });
+    // 1. Bright glowing orange/yellow spark pool
+    const sparkCount = 120;
+    this.sparkPositions = new Float32Array(sparkCount * 3);
+    for (let i = 0; i < sparkCount; i++) {
+      this.sparkData.push({ vx: 0, vy: 0, vz: 0, life: 1, maxLife: 1 });
       this.sparkPositions[i * 3 + 1] = -999;
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(this.sparkPositions, 3));
     const mat = new THREE.PointsMaterial({
-      color: 0xffaa33,
-      size: 0.36,
+      color: 0xffbb33,
+      size: 0.4,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.96,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
@@ -687,23 +909,110 @@ export class RacingGameEngine {
     this.sparkPoints.frustumCulled = false;
     this.sparkPoints.visible = false;
     this.scene.add(this.sparkPoints);
+
+    // 2. Soft rising white/grey smoke puffs for impact, hood, and tire skids
+    const smokeCount = 72;
+    this.smokePositions = new Float32Array(smokeCount * 3);
+    for (let i = 0; i < smokeCount; i++) {
+      this.smokeData.push({ vx: 0, vy: 0, vz: 0, life: 1, maxLife: 1 });
+      this.smokePositions[i * 3 + 1] = -999;
+    }
+    const smokeGeo = new THREE.BufferGeometry();
+    smokeGeo.setAttribute("position", new THREE.BufferAttribute(this.smokePositions, 3));
+    const smokeTex = createSoftGlowTexture("rgba(235,238,242,0.72)", "rgba(180,188,198,0.22)");
+    const smokeMat = new THREE.PointsMaterial({
+      map: smokeTex,
+      size: 1.9,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    this.smokePoints = new THREE.Points(smokeGeo, smokeMat);
+    this.smokePoints.frustumCulled = false;
+    this.smokePoints.visible = false;
+    this.scene.add(this.smokePoints);
   }
 
-  private triggerCrashSparks(x: number, y: number, z: number): void {
+  private triggerSparkBurst(x: number, y: number, z: number, count: number, spread = 18): void {
     this.sparksActive = true;
     this.sparkPoints.visible = true;
-    for (let i = 0; i < this.sparkData.length; i++) {
-      const p = this.sparkData[i];
+    const total = this.sparkData.length;
+    for (let i = 0; i < count; i++) {
+      const idx = this.sparkCursor % total;
+      this.sparkCursor = (this.sparkCursor + 1) % total;
+      const p = this.sparkData[idx];
       p.life = 0;
-      p.maxLife = 0.45 + Math.random() * 0.55;
-      p.vx = (Math.random() - 0.5) * 18;
-      p.vy = 3 + Math.random() * 11;
-      p.vz = (Math.random() - 0.5) * 16 - 4;
-      this.sparkPositions[i * 3] = x + (Math.random() - 0.5) * 1.2;
-      this.sparkPositions[i * 3 + 1] = y + Math.random() * 0.6;
-      this.sparkPositions[i * 3 + 2] = z + (Math.random() - 0.5) * 1.2;
+      p.maxLife = 0.42 + Math.random() * 0.6;
+      p.vx = (Math.random() - 0.5) * spread;
+      p.vy = 2.8 + Math.random() * 11.5;
+      p.vz = (Math.random() - 0.5) * spread - 5;
+      this.sparkPositions[idx * 3] = x + (Math.random() - 0.5) * 0.8;
+      this.sparkPositions[idx * 3 + 1] = y + Math.random() * 0.45;
+      this.sparkPositions[idx * 3 + 2] = z + (Math.random() - 0.5) * 0.8;
     }
     (this.sparkPoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private emitSmokePuff(x: number, y: number, z: number, vx: number, vy: number, vz: number, maxLife = 0.95): void {
+    this.smokeActive = true;
+    this.smokePoints.visible = true;
+    const idx = this.smokeCursor % this.smokeData.length;
+    this.smokeCursor = (this.smokeCursor + 1) % this.smokeData.length;
+    const p = this.smokeData[idx];
+    p.life = 0;
+    p.maxLife = maxLife;
+    p.vx = vx;
+    p.vy = vy;
+    p.vz = vz;
+    this.smokePositions[idx * 3] = x;
+    this.smokePositions[idx * 3 + 1] = y;
+    this.smokePositions[idx * 3 + 2] = z;
+    (this.smokePoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private resetCrashParticles(): void {
+    this.sparksActive = false;
+    this.sparkPoints.visible = false;
+    for (let i = 0; i < this.sparkData.length; i++) {
+      this.sparkData[i].life = this.sparkData[i].maxLife;
+      this.sparkPositions[i * 3 + 1] = -999;
+    }
+    this.smokeActive = false;
+    this.smokePoints.visible = false;
+    for (let i = 0; i < this.smokeData.length; i++) {
+      this.smokeData[i].life = this.smokeData[i].maxLife;
+      this.smokePositions[i * 3 + 1] = -999;
+    }
+    this.smokeEmitAcc = 0;
+    this.crashFlash = 0;
+    this.hitActor = null;
+  }
+
+  private resetTrafficActorState(actor: TrafficActor, lane: number, z: number, speed: number): void {
+    actor.active = true;
+    actor.laneIndex = lane;
+    actor.targetLaneIndex = lane;
+    actor.x = LANE_CENTERS[lane];
+    actor.z = z;
+    actor.speed = speed;
+    actor.speedBoost = 0;
+    actor.nearMissTriggered = false;
+    actor.blinker = "none";
+    actor.blinkerTimer = 0;
+    actor.blinkerOffDelay = 0;
+    actor.hazardTimeLeft = 0;
+    actor.laneChangeDelay = 0;
+    actor.laneChangeProgress = 0;
+    actor.laneChangeDuration = 1.0;
+    actor.laneChangeStartX = LANE_CENTERS[lane];
+    actor.reactCooldown = 0;
+    actor.car.root.position.set(actor.x, 0, z);
+    actor.car.root.rotation.set(0, 0, 0);
+    if (actor.car.blinkerLeftMat) actor.car.blinkerLeftMat.emissiveIntensity = 0;
+    if (actor.car.blinkerRightMat) actor.car.blinkerRightMat.emissiveIntensity = 0;
+    assignRandomTrafficColor(actor.car);
+    actor.car.root.visible = true;
   }
 
   private seedInitialTraffic(): void {
@@ -719,14 +1028,7 @@ export class RacingGameEngine {
     for (const s of initial) {
       const actor = this.trafficPool.find((t) => !t.active);
       if (!actor) break;
-      actor.active = true;
-      actor.lane = s.lane;
-      actor.z = s.z;
-      actor.speed = s.speed;
-      actor.nearMissTriggered = false;
-      assignRandomTrafficColor(actor.car);
-      actor.car.root.position.set(LANE_CENTERS[s.lane], 0, s.z);
-      actor.car.root.visible = true;
+      this.resetTrafficActorState(actor, s.lane, s.z, s.speed);
     }
   }
 
@@ -734,8 +1036,19 @@ export class RacingGameEngine {
     for (const t of this.trafficPool) {
       t.active = false;
       t.nearMissTriggered = false;
+      t.blinker = "none";
+      t.hazardTimeLeft = 0;
+      t.blinkerOffDelay = 0;
+      t.laneChangeDelay = 0;
+      t.laneChangeProgress = 0;
+      t.reactCooldown = 0;
+      t.speedBoost = 0;
+      t.car.root.rotation.set(0, 0, 0);
+      if (t.car.blinkerLeftMat) t.car.blinkerLeftMat.emissiveIntensity = 0;
+      if (t.car.blinkerRightMat) t.car.blinkerRightMat.emissiveIntensity = 0;
       t.car.root.visible = false;
     }
+    this.blinkerBounceLight.intensity = 0;
   }
 
   private spawnTrafficCar(): void {
@@ -752,9 +1065,12 @@ export class RacingGameEngine {
 
     let chosenLane = -1;
     for (const lane of candidateLanes) {
-      // Avoid overlapping same lane car
+      // Avoid overlapping same lane car (check both current and target lanes!)
       const tooCloseSameLane = this.trafficPool.some(
-        (t) => t.active && t.lane === lane && Math.abs(t.z - clampedZ) < 28
+        (t) =>
+          t.active &&
+          (t.laneIndex === lane || t.targetLaneIndex === lane) &&
+          Math.abs(t.z - clampedZ) < 28
       );
       if (tooCloseSameLane) continue;
 
@@ -762,7 +1078,8 @@ export class RacingGameEngine {
       const blockedOtherLanes = new Set<number>();
       for (const t of this.trafficPool) {
         if (t.active && Math.abs(t.z - clampedZ) < 16) {
-          blockedOtherLanes.add(t.lane);
+          blockedOtherLanes.add(t.laneIndex);
+          blockedOtherLanes.add(t.targetLaneIndex);
         }
       }
       if (blockedOtherLanes.size >= 3) continue;
@@ -773,14 +1090,8 @@ export class RacingGameEngine {
 
     if (chosenLane === -1) return;
 
-    actor.active = true;
-    actor.lane = chosenLane;
-    actor.z = clampedZ;
-    actor.speed = TRAFFIC_MIN_SPEED + Math.random() * (TRAFFIC_MAX_SPEED - TRAFFIC_MIN_SPEED);
-    actor.nearMissTriggered = false;
-    assignRandomTrafficColor(actor.car);
-    actor.car.root.position.set(LANE_CENTERS[chosenLane], 0, clampedZ);
-    actor.car.root.visible = true;
+    const speed = TRAFFIC_MIN_SPEED + Math.random() * (TRAFFIC_MAX_SPEED - TRAFFIC_MIN_SPEED);
+    this.resetTrafficActorState(actor, chosenLane, clampedZ, speed);
   }
 
   public applyWeather(mode: WeatherMode): void {
@@ -843,11 +1154,12 @@ export class RacingGameEngine {
     this.rainLines.visible = cfg.rainVisible;
     this.snowPoints.visible = cfg.snowVisible;
 
-    // Player car invisible SpotLights (no floating meshes attached to car)
-    if (this.playerCar) {
-      const hlOn = cfg.headlightsOn;
-      for (const s of this.playerCar.headlightSpots) s.intensity = hlOn ? (mode === "rainy" ? 56 : 28) : 0;
-    }
+    // Player cars invisible SpotLights (no floating meshes attached to any car)
+    const hlOn = cfg.headlightsOn;
+    const spotIntensity = hlOn ? (mode === "rainy" ? 56 : 28) : 0;
+    this.playerCars.forEach((car) => {
+      for (const s of car.headlightSpots) s.intensity = spotIntensity;
+    });
 
     // Traffic car built-in GLB headlight & taillight materials (O(1), no floating meshes)
     if (this.trafficTemplate) {
@@ -877,16 +1189,19 @@ export class RacingGameEngine {
     this.nearMissCount = 0;
     this.cameraShake = 0;
     this.crashTimer = 0;
-    this.sparksActive = false;
-    this.sparkPoints.visible = false;
+    this.crashRealTime = 0;
+    this.resetCrashParticles();
     this.spawnCooldown = 0.25;
 
     if (this.playerCar) {
       this.playerCar.root.position.set(this.playerX, 0, 0);
+      this.playerCar.root.scale.setScalar(1);
       this.playerCar.bodyTilt.rotation.set(0, 0, 0);
       this.playerCar.bodyTilt.position.set(0, 0, 0);
       this.playerCar.nitroFlames.visible = false;
+      this.playerCar.revFlames.visible = false;
     }
+    this.carSwitchTimer = 0;
 
     this.seedInitialTraffic();
     this.emitHud();
@@ -895,6 +1210,7 @@ export class RacingGameEngine {
   public pauseGame(): void {
     if (this.phase === "playing") {
       this.phase = "paused";
+      this.stopHorn();
       this.audio.updateEngine(0, false, false);
       this.emitHud();
     }
@@ -916,15 +1232,21 @@ export class RacingGameEngine {
     this.steerAngle = 0;
     this.bodyRoll = 0;
     this.isNitroActive = false;
+    this.stopHorn();
     this.cameraShake = 0;
-    this.sparksActive = false;
-    this.sparkPoints.visible = false;
+    this.crashTimer = 0;
+    this.crashRealTime = 0;
+    this.resetCrashParticles();
     this.audio.updateEngine(0, false, false);
     if (this.playerCar) {
       this.playerCar.root.position.set(this.playerX, 0, 0);
+      this.playerCar.root.scale.setScalar(1);
       this.playerCar.bodyTilt.rotation.set(0, 0, 0);
+      this.playerCar.bodyTilt.position.set(0, 0, 0);
       this.playerCar.nitroFlames.visible = false;
+      this.playerCar.revFlames.visible = false;
     }
+    this.carSwitchTimer = 0;
     this.seedInitialTraffic();
     this.emitHud();
   }
@@ -941,6 +1263,176 @@ export class RacingGameEngine {
     return this.audio.isMuted();
   }
 
+  public getTuning(): CarTuningConfig {
+    return { ...this.tuning };
+  }
+
+  public getSelectedCarId(): PlayerCarId {
+    return this.selectedCarId;
+  }
+
+  public selectCar(carId: PlayerCarId, direction: -1 | 1 = 1): void {
+    if (!this.playerCars.has(carId)) return;
+    if (carId === this.selectedCarId) return;
+
+    const prevCar = this.playerCar;
+    const nextCar = this.playerCars.get(carId)!;
+
+    if (prevCar) {
+      prevCar.root.visible = false;
+      prevCar.root.scale.setScalar(1);
+      prevCar.root.position.set(this.playerX, 0, 0);
+      prevCar.revFlames.visible = false;
+      prevCar.nitroFlames.visible = false;
+      prevCar.bodyTilt.rotation.set(0, 0, 0);
+      prevCar.bodyTilt.position.set(0, 0, 0);
+    }
+
+    this.selectedCarId = carId;
+    this.playerCar = nextCar;
+    nextCar.applyBodyColor(this.tuning.bodyColor);
+    nextCar.applyWheelColor(this.tuning.wheelColor);
+    nextCar.root.position.set(this.playerX, 0, 0);
+    nextCar.bodyTilt.rotation.set(0, 0, 0);
+    nextCar.bodyTilt.position.set(0, 0, 0);
+    nextCar.revFlames.visible = false;
+    nextCar.nitroFlames.visible = false;
+    nextCar.root.visible = true;
+
+    // Trigger subtle slide + pop scale bounce transition
+    this.carSwitchDir = direction;
+    this.carSwitchTimer = this.carSwitchDuration;
+
+    try {
+      window.localStorage.setItem(SELECTED_CAR_KEY, carId);
+    } catch {
+      // ignore storage errors in restricted iframes
+    }
+
+    this.emitHud();
+  }
+
+  public cycleCar(direction: -1 | 1): void {
+    if (!this.modelsReady || this.playerCars.size <= 1) return;
+    const idx = PLAYER_CARS.findIndex((c) => c.id === this.selectedCarId);
+    const len = PLAYER_CARS.length;
+    const nextIdx = ((idx < 0 ? 0 : idx) + direction + len) % len;
+    this.selectCar(PLAYER_CARS[nextIdx].id, direction);
+  }
+
+  public applyTuning(config: CarTuningConfig): void {
+    this.tuning = { ...config };
+    saveTuning(this.tuning);
+    this.audio.setExhaustLevel(this.tuning.exhaustLevel);
+    // Apply to all pre-built garage cars so instant switching stays 100% synced
+    this.playerCars.forEach((car) => {
+      car.applyBodyColor(this.tuning.bodyColor);
+      car.applyWheelColor(this.tuning.wheelColor);
+    });
+  }
+
+  public setTuningMode(active: boolean): void {
+    this.tuningMode = active;
+    if (!active && this.playerCar) {
+      this.playerCar.revFlames.visible = false;
+      this.playerCar.bodyTilt.rotation.x = 0;
+      this.revVisualTimer = 0;
+    }
+  }
+
+  public revEngine(): void {
+    this.audio.revEngine(this.tuning.exhaustLevel);
+    this.revVisualTimer = 1.35;
+  }
+
+  public startHorn(): void {
+    if (this.phase !== "playing" && this.phase !== "menu") return;
+    const started = this.audio.startHorn();
+    if (started || !this.isHornActive) {
+      this.isHornActive = this.audio.isHornActive();
+      this.hornRetriggerTimer = 0.35;
+      if (this.phase === "playing") {
+        this.notifyTrafficOfHorn();
+      }
+      this.emitHud();
+    }
+  }
+
+  public stopHorn(): void {
+    this.audio.stopHorn();
+    if (this.isHornActive) {
+      this.isHornActive = false;
+      this.emitHud();
+    }
+  }
+
+  private isLaneSafeForTraffic(actor: TrafficActor, candidateLane: number): boolean {
+    if (candidateLane < 0 || candidateLane >= LANE_CENTERS.length) return false;
+    const targetX = LANE_CENTERS[candidateLane];
+    const safetyGapZ = 15.5;
+    for (const other of this.trafficPool) {
+      if (!other.active || other === actor) continue;
+      if (Math.abs(other.z - actor.z) >= safetyGapZ) continue;
+      // Reject if another car is in that lane, targeting that lane, or physically overlapping its center
+      if (
+        other.laneIndex === candidateLane ||
+        other.targetLaneIndex === candidateLane ||
+        Math.abs(other.x - targetX) < 2.45
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private notifyTrafficOfHorn(): void {
+    // Find the closest traffic car ahead (within ~50m) that overlaps horizontally with the player
+    let closest: TrafficActor | null = null;
+    let closestDist = 52;
+
+    for (const actor of this.trafficPool) {
+      if (!actor.active) continue;
+      if (actor.z >= -2.2 || actor.z < -closestDist) continue;
+      // Skip cars already changing lanes or still on cooldown
+      if (actor.targetLaneIndex !== actor.laneIndex || actor.reactCooldown > 0) continue;
+
+      const lateralDist = Math.abs(actor.x - this.playerX);
+      if (lateralDist < 2.35) {
+        closest = actor;
+        closestDist = -actor.z;
+      }
+    }
+
+    if (!closest) return;
+
+    // Prefer right lane when both are open, otherwise pick whichever adjacent lane is free
+    const rightLane = closest.laneIndex + 1;
+    const leftLane = closest.laneIndex - 1;
+    const rightSafe = this.isLaneSafeForTraffic(closest, rightLane);
+    const leftSafe = this.isLaneSafeForTraffic(closest, leftLane);
+
+    if (rightSafe || leftSafe) {
+      const goRight = rightSafe;
+      closest.targetLaneIndex = goRight ? rightLane : leftLane;
+      closest.blinker = goRight ? "right" : "left";
+      closest.blinkerTimer = 0; // start lit immediately for instant visual feedback!
+      closest.blinkerOffDelay = 0;
+      closest.hazardTimeLeft = 0;
+      closest.laneChangeDelay = 0.18 + Math.random() * 0.06;
+      closest.laneChangeProgress = 0;
+      closest.laneChangeDuration = 0.95 + Math.random() * 0.22;
+      closest.laneChangeStartX = closest.x;
+      closest.reactCooldown = 3.0;
+    } else {
+      // Both sides blocked: briefly flash hazard lights and give a small forward speed nudge
+      closest.blinker = "hazard";
+      closest.blinkerTimer = 0;
+      closest.hazardTimeLeft = 1.05;
+      closest.speedBoost = 4.2;
+      closest.reactCooldown = 2.6;
+    }
+  }
+
   private handleResize = (): void => {
     const w = this.container.clientWidth || window.innerWidth;
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
@@ -953,12 +1445,15 @@ export class RacingGameEngine {
     this.callbacks.onHudUpdate({
       phase: this.phase,
       weather: this.weather,
+      selectedCarId: this.selectedCarId,
       speedKmh: Math.round(this.speed * SPEED_TO_KMH),
       score: Math.floor(this.score),
       bestScore: Math.floor(this.bestScore),
       distanceM: Math.floor(this.distanceM),
       nitro: Math.round(this.nitro),
       isNitroActive: this.isNitroActive,
+      isHornActive: this.isHornActive,
+      crashFlash: this.crashFlash,
       combo: this.combo,
       comboTimer: this.combo > 1 ? Math.max(0, this.comboTimeLeft / this.comboDuration) : 0,
       nearMissCount: this.nearMissCount,
@@ -989,12 +1484,15 @@ export class RacingGameEngine {
       this.updateMenu(dt);
     } else if (this.phase === "playing") {
       this.updatePlaying(dt);
+    } else if (this.phase === "crashing") {
+      this.updateCrashing(dt);
     } else if (this.phase === "gameover") {
       this.updateGameOver(dt);
     }
 
     this.updateWeatherParticles(dt);
     if (this.sparksActive) this.updateCrashSparks(dt);
+    if (this.smokeActive) this.updateSmokeParticles(dt);
 
     // Emit HUD at ~20 Hz so React never causes frame drops
     this.hudEmitAcc += dt;
@@ -1008,8 +1506,10 @@ export class RacingGameEngine {
     // Gentle endless highway cruise on Start Screen while camera orbits the Lamborghini
     const menuSpeed = 16;
     this.speed = menuSpeed;
-    this.scrollWorld(menuSpeed * dt);
-    this.spinPlayerWheels(menuSpeed * dt);
+    const scrollDist = menuSpeed * dt;
+    this.scrollWorld(scrollDist);
+    this.updatePedestrians(dt, scrollDist);
+    this.spinPlayerWheels(scrollDist);
 
     // Smoothly glide distant traffic cars in menu background
     for (const t of this.trafficPool) {
@@ -1020,20 +1520,67 @@ export class RacingGameEngine {
         t.z = TRAFFIC_SPAWN_MIN_Z - Math.random() * 80;
         assignRandomTrafficColor(t.car);
       }
-      t.car.root.position.set(LANE_CENTERS[t.lane], 0, t.z);
+      t.car.root.position.set(t.x, 0, t.z);
       for (const w of t.car.wheelSpinPivots) {
         w.pivot.rotation.x += (t.speed * dt) / w.radius;
       }
     }
 
     // Slow dramatic hero orbit around the player's Lamborghini Aventador
-    this.orbitAngle += dt * 0.24;
-    const radius = 6.9;
+    this.orbitAngle += dt * (this.tuningMode ? 0.34 : 0.24);
+    const radius = this.tuningMode ? 6.15 : 6.9;
     const camX = this.playerX + Math.sin(this.orbitAngle) * radius;
     const camZ = Math.cos(this.orbitAngle) * radius * 0.96 + 0.6;
-    const camY = 2.15 + Math.sin(this.orbitAngle * 1.4) * 0.35;
+    const camY = (this.tuningMode ? 1.85 : 2.15) + Math.sin(this.orbitAngle * 1.4) * 0.28;
     this.camera.position.lerp(this.tmpVec.set(camX, camY, camZ), Math.min(1, dt * 4));
-    this.camera.lookAt(this.playerX, 0.72, -0.8);
+    // Shift look target slightly when Tuning panel is open so the car stays unobstructed
+    const isDesktop = (this.container.clientWidth || window.innerWidth) >= 768;
+    const lookOffsetX = this.tuningMode && isDesktop ? 1.15 : 0;
+    const lookOffsetY = this.tuningMode && !isDesktop ? -0.55 : 0;
+    this.camera.lookAt(this.playerX + lookOffsetX, 0.72 + lookOffsetY, -0.5);
+
+    // Subtle chassis rev vibration, exhaust flame pops & car-switch pop/slide transition
+    if (this.playerCar) {
+      if (this.carSwitchTimer > 0) {
+        this.carSwitchTimer = Math.max(0, this.carSwitchTimer - dt);
+        const progress = 1 - this.carSwitchTimer / this.carSwitchDuration;
+        // Ease-out slide toward center + subtle pop overshoot bounce
+        const easeOut = 1 - Math.pow(1 - progress, 3);
+        const slideOffset = (1 - easeOut) * 1.1 * this.carSwitchDir;
+        // Scale: 0.86 -> ~1.045 -> 1.0
+        const overshoot = Math.sin(progress * Math.PI) * 0.065 * (1 - progress * 0.35);
+        const scale = Math.min(1.06, 0.86 + easeOut * 0.14 + overshoot);
+        this.playerCar.root.position.set(this.playerX + slideOffset, 0, 0);
+        this.playerCar.root.scale.setScalar(scale);
+      } else {
+        this.playerCar.root.position.set(this.playerX, 0, 0);
+        this.playerCar.root.scale.setScalar(1);
+      }
+
+      if (this.revVisualTimer > 0) {
+        this.revVisualTimer = Math.max(0, this.revVisualTimer - dt);
+        const lvl = this.tuning.exhaustLevel;
+        const t = 1.35 - this.revVisualTimer;
+        const shake = Math.sin(this.elapsedTime * 58) * (0.004 + lvl * 0.0025) * (this.revVisualTimer / 1.35);
+        this.playerCar.bodyTilt.position.y = Math.abs(shake);
+        this.playerCar.bodyTilt.rotation.x = t < 0.35 ? 0.012 + lvl * 0.004 : 0;
+
+        // Backfire flame pops on deceleration for Level 2–4 (subtle quick blip on Level 1 too)
+        let flameOn = false;
+        if (lvl >= 2 && t > 0.56 && t < 0.72) flameOn = true;
+        if (lvl >= 3 && t > 0.79 && t < 0.92) flameOn = true;
+        if (lvl >= 4 && ((t > 0.32 && t < 0.48) || (t > 0.99 && t < 1.14))) flameOn = true;
+        this.playerCar.revFlames.visible = flameOn;
+        if (flameOn) {
+          const s = 0.72 + lvl * 0.24 + Math.random() * 0.45;
+          this.playerCar.revFlames.scale.set(0.95, 0.95, s);
+        }
+      } else {
+        this.playerCar.bodyTilt.position.y *= 0.85;
+        this.playerCar.bodyTilt.rotation.x *= 0.85;
+        this.playerCar.revFlames.visible = false;
+      }
+    }
 
     const targetFov = 50;
     if (Math.abs(this.currentFov - targetFov) > 0.05) {
@@ -1053,30 +1600,35 @@ export class RacingGameEngine {
       }
     }
 
+    // Engine upgrade stats
+    const engineSpec = ENGINE_UPGRADES[this.tuning.engineLevel];
+
     // Nitro logic
     const wantNitro = this.input.nitro && this.nitro > 2;
     this.isNitroActive = wantNitro;
     if (this.isNitroActive) {
-      this.nitro = Math.max(0, this.nitro - NITRO_DRAIN_PER_SEC * dt);
+      this.nitro = Math.max(0, this.nitro - NITRO_DRAIN_PER_SEC * engineSpec.nitroDrainMultiplier * dt);
     } else {
       this.nitro = Math.min(100, this.nitro + NITRO_REFILL_PER_SEC * dt);
     }
 
-    // Smooth forward acceleration, braking, and progressive top-speed ramp
+    // Smooth forward acceleration, braking, and progressive top-speed ramp scaled by Engine level
     const difficultyBoost = Math.min(12, this.distanceM * 0.0022);
-    const baseMax = MAX_SPEED_MPS + difficultyBoost;
-    const targetMax = this.isNitroActive ? NITRO_MAX_SPEED_MPS + difficultyBoost * 0.6 : baseMax;
+    const baseMax = engineSpec.maxSpeedMps + difficultyBoost;
+    const targetMax = this.isNitroActive
+      ? engineSpec.nitroMaxSpeedMps + difficultyBoost * 0.6
+      : baseMax;
 
     if (this.isNitroActive) {
-      this.speed += (targetMax - this.speed) * Math.min(1, dt * 3.4);
+      this.speed += (targetMax - this.speed) * Math.min(1, dt * 3.4 * engineSpec.nitroAccelMultiplier);
     } else if (this.input.up) {
-      this.speed += 28 * dt;
+      this.speed += 28 * engineSpec.accelMultiplier * dt;
     } else if (this.input.down) {
       this.speed -= 42 * dt;
     } else {
       // Gentle cruising inertia toward dynamic floor so traffic always feels exciting
       const cruiseTarget = Math.min(baseMax * 0.62, CRUISE_SPEED_MPS + 12 + difficultyBoost * 0.5);
-      this.speed += (cruiseTarget - this.speed) * Math.min(1, dt * 0.9);
+      this.speed += (cruiseTarget - this.speed) * Math.min(1, dt * 0.9 * engineSpec.accelMultiplier);
     }
     this.speed = Math.max(MIN_SPEED_MPS, Math.min(targetMax, this.speed));
 
@@ -1126,21 +1678,22 @@ export class RacingGameEngine {
     const forwardDist = this.speed * dt;
     this.distanceM += forwardDist;
     // Score scales with speed and combo multiplier
-    this.score += forwardDist * (0.45 + (this.speed / MAX_SPEED_MPS) * 0.55) * (this.isNitroActive ? 1.5 : 1);
+    this.score += forwardDist * (0.45 + (this.speed / engineSpec.maxSpeedMps) * 0.55) * (this.isNitroActive ? 1.5 : 1);
 
     this.scrollWorld(forwardDist);
+    this.updatePedestrians(dt, forwardDist);
     this.spinPlayerWheels(forwardDist);
     this.updateTraffic(dt);
 
     // Update engine audio
     this.audio.updateEngine(
-      Math.min(1, (this.speed - MIN_SPEED_MPS) / (MAX_SPEED_MPS - MIN_SPEED_MPS)),
+      Math.min(1, (this.speed - MIN_SPEED_MPS) / (engineSpec.maxSpeedMps - MIN_SPEED_MPS)),
       true,
       this.isNitroActive
     );
 
     // Chase camera with dynamic FOV zoom during high speed & Nitro boost
-    const targetFov = 58 + ((this.speed - CRUISE_SPEED_MPS) / (MAX_SPEED_MPS - CRUISE_SPEED_MPS)) * 11 + (this.isNitroActive ? 14 : 0);
+    const targetFov = 58 + ((this.speed - CRUISE_SPEED_MPS) / (engineSpec.maxSpeedMps - CRUISE_SPEED_MPS)) * 11 + (this.isNitroActive ? 14 : 0);
     this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 6);
     this.camera.fov = this.currentFov;
     this.camera.updateProjectionMatrix();
@@ -1159,22 +1712,350 @@ export class RacingGameEngine {
     this.camera.lookAt(this.playerX * 0.88, 1.05, -16);
   }
 
+  private updateCrashing(dt: number): void {
+    this.crashRealTime += dt;
+    this.crashFlash = Math.max(0, this.crashFlash - dt * 2.6);
+
+    // Punchy brief hit-stop (~0.06s), then smooth slow-motion ramp from 0.35 -> 0.88 over ~0.9s
+    let timeScale = 0.88;
+    if (this.crashRealTime < 0.06) {
+      timeScale = 0.04;
+    } else if (this.crashRealTime < 0.96) {
+      const u = (this.crashRealTime - 0.06) / 0.9;
+      const eased = 1 - (1 - u) * (1 - u);
+      timeScale = 0.35 + eased * 0.53;
+    }
+    const simDt = dt * timeScale;
+
+    // 1. Player car slides forward with momentum while rapidly decelerating
+    this.speed = Math.max(0, this.speed - 21 * simDt);
+    const forwardDist = this.speed * simDt;
+    this.scrollWorld(forwardDist);
+    this.updatePedestrians(simDt, forwardDist);
+    this.spinPlayerWheels(forwardDist * 0.72); // partially locked wheels skidding
+
+    // Player lateral push & containment
+    this.playerX += this.playerCrashVx * simDt;
+    this.playerCrashVx *= Math.max(0, 1 - 3.1 * simDt);
+    if (this.playerX < -PLAYER_MAX_X) {
+      this.playerX = -PLAYER_MAX_X;
+      this.playerCrashVx = Math.abs(this.playerCrashVx) * 0.45;
+      this.triggerSparkBurst(-PLAYER_MAX_X - 0.5, 0.5, 0, 10, 11);
+    } else if (this.playerX > PLAYER_MAX_X) {
+      this.playerX = PLAYER_MAX_X;
+      this.playerCrashVx = -Math.abs(this.playerCrashVx) * 0.45;
+      this.triggerSparkBurst(PLAYER_MAX_X + 0.5, 0.5, 0, 10, 11);
+    }
+
+    // Player nose dip, body roll, and gentle fishtail yaw as it skids to a stop
+    this.playerCrashPitch += (0 - this.playerCrashPitch) * Math.min(1, simDt * 3.8);
+    this.playerCrashRoll += (0 - this.playerCrashRoll) * Math.min(1, simDt * 3.2);
+    this.playerCrashYaw += (this.playerCrashYawTarget - this.playerCrashYaw) * Math.min(1, simDt * 4.5);
+
+    if (this.playerCar) {
+      this.playerCar.root.position.x = this.playerX;
+      this.playerCar.bodyTilt.rotation.x = this.playerCrashPitch;
+      this.playerCar.bodyTilt.rotation.z = this.playerCrashRoll;
+      this.playerCar.bodyTilt.rotation.y = this.playerCrashYaw;
+      this.playerCar.nitroFlames.visible = false;
+    }
+
+    // 2. Hit traffic car shoots forward ahead of the player, spins, hops, and bounces off guardrails
+    if (this.hitActor && this.hitActor.active) {
+      const ha = this.hitActor;
+      this.hitCrashGuardrailCooldown = Math.max(0, this.hitCrashGuardrailCooldown - dt);
+
+      // Decelerate hit car smoothly via skid friction, staying ahead of player on impact
+      this.hitCrashFwdSpeed = Math.max(0, this.hitCrashFwdSpeed - 12.5 * simDt);
+      const relZ = (this.speed - this.hitCrashFwdSpeed) * simDt;
+      ha.z += relZ;
+
+      ha.x += this.hitCrashVx * simDt;
+      this.hitCrashVx *= Math.max(0, 1 - 1.65 * simDt);
+
+      // Guardrail bounce with burst of sparks and subtle metallic clank
+      const railLimit = PLAYER_MAX_X + 0.1;
+      if (ha.x < -railLimit) {
+        ha.x = -railLimit;
+        this.hitCrashVx = Math.max(3.2, Math.abs(this.hitCrashVx) * 0.6);
+        this.hitCrashYawVel = -this.hitCrashYawVel * 0.65;
+        this.hitCrashRoll += 0.14;
+        if (this.hitCrashGuardrailCooldown <= 0) {
+          this.hitCrashGuardrailCooldown = 0.25;
+          this.cameraShake = Math.max(this.cameraShake, 0.26);
+          this.triggerSparkBurst(-railLimit - 0.5, 0.65, ha.z, 26, 15);
+          this.audio.playGuardrailBounce();
+        }
+      } else if (ha.x > railLimit) {
+        ha.x = railLimit;
+        this.hitCrashVx = -Math.max(3.2, Math.abs(this.hitCrashVx) * 0.6);
+        this.hitCrashYawVel = -this.hitCrashYawVel * 0.65;
+        this.hitCrashRoll -= 0.14;
+        if (this.hitCrashGuardrailCooldown <= 0) {
+          this.hitCrashGuardrailCooldown = 0.25;
+          this.cameraShake = Math.max(this.cameraShake, 0.26);
+          this.triggerSparkBurst(railLimit + 0.5, 0.65, ha.z, 26, 15);
+          this.audio.playGuardrailBounce();
+        }
+      }
+
+      // Vertical hop + damped landing bounce
+      this.hitCrashVy -= 18 * simDt;
+      this.hitCrashY += this.hitCrashVy * simDt;
+      if (this.hitCrashY <= 0) {
+        this.hitCrashY = 0;
+        if (Math.abs(this.hitCrashVy) > 1.2) {
+          this.hitCrashVy = -this.hitCrashVy * 0.34;
+          this.hitCrashPitch *= 0.65;
+          this.triggerSparkBurst(ha.x, 0.15, ha.z, 8, 9);
+        } else {
+          this.hitCrashVy = 0;
+        }
+      }
+
+      // Spinning yaw + damped pitch/roll bounce
+      this.hitCrashYaw += this.hitCrashYawVel * simDt;
+      this.hitCrashYawVel *= Math.max(0, 1 - 1.45 * simDt);
+      this.hitCrashPitch *= Math.max(0, 1 - 3.6 * simDt);
+      this.hitCrashRoll *= Math.max(0, 1 - 3.2 * simDt);
+
+      ha.car.root.position.set(ha.x, this.hitCrashY, ha.z);
+      ha.car.root.rotation.set(this.hitCrashPitch, this.hitCrashYaw, this.hitCrashRoll);
+
+      for (const w of ha.car.wheelSpinPivots) {
+        w.pivot.rotation.x += (this.hitCrashFwdSpeed * simDt * 0.6) / w.radius;
+      }
+    }
+
+    // 3. Keep other active traffic cars gliding along naturally (avoid frozen world)
+    for (const t of this.trafficPool) {
+      if (!t.active || t === this.hitActor) continue;
+      const effSpeed = t.speed + t.speedBoost;
+      t.z += (this.speed - effSpeed) * simDt;
+      if (t.z > TRAFFIC_DESPAWN_Z || t.z < TRAFFIC_SPAWN_MAX_Z - 40) {
+        t.active = false;
+        t.car.root.visible = false;
+        continue;
+      }
+      t.car.root.position.set(t.x, 0, t.z);
+      for (const w of t.car.wheelSpinPivots) {
+        w.pivot.rotation.x += (effSpeed * simDt) / w.radius;
+      }
+    }
+
+    // 4. Rising hood smoke & tire skid smoke while both cars slide
+    this.smokeEmitAcc += dt;
+    if (this.smokeEmitAcc >= 0.055) {
+      this.smokeEmitAcc = 0;
+      // Player hood smoke
+      this.emitSmokePuff(
+        this.playerX + (Math.random() - 0.5) * 0.9,
+        0.72,
+        -1.35 + (Math.random() - 0.5) * 0.5,
+        (Math.random() - 0.5) * 1.4,
+        1.8 + Math.random() * 1.2,
+        this.speed * 0.25,
+        1.15
+      );
+      // Player rear tire skid smoke
+      if (this.speed > 4) {
+        this.emitSmokePuff(
+          this.playerX + (Math.random() < 0.5 ? -0.75 : 0.75),
+          0.18,
+          1.45,
+          -this.playerCrashVx * 0.25 + (Math.random() - 0.5) * 0.8,
+          0.55 + Math.random() * 0.5,
+          this.speed * 0.3,
+          0.8
+        );
+      }
+      // Hit traffic car skid / impact smoke
+      if (this.hitActor && this.hitActor.active && this.hitCrashFwdSpeed > 3) {
+        this.emitSmokePuff(
+          this.hitActor.x + (Math.random() - 0.5) * 1.0,
+          0.25 + this.hitCrashY,
+          this.hitActor.z + 1.2,
+          -this.hitCrashVx * 0.2 + (Math.random() - 0.5) * 1.0,
+          0.9 + Math.random() * 0.8,
+          (this.speed - this.hitCrashFwdSpeed) * 0.3,
+          0.9
+        );
+      }
+    }
+
+    // 5. Cinematic crash camera: strong decaying shake, higher/side pullback, relaxed FOV
+    this.cameraShake = Math.max(0, this.cameraShake - dt * 1.55);
+    const sx = (Math.random() - 0.5) * this.cameraShake;
+    const sy = (Math.random() - 0.5) * this.cameraShake;
+
+    const targetFov = 55;
+    this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 3.5);
+    this.camera.fov = this.currentFov;
+    this.camera.updateProjectionMatrix();
+
+    const sideSign = -this.crashSide; // drift slightly opposite the hit car for dramatic framing
+    const camTargetX = this.playerX + sideSign * (2.6 + Math.min(2.0, this.crashRealTime * 1.1)) + sx;
+    const camTargetY = 3.55 + Math.min(0.65, this.crashRealTime * 0.4) + sy;
+    const camTargetZ = 8.4 + Math.min(1.6, this.crashRealTime * 0.9);
+    this.camera.position.lerp(this.tmpVec.set(camTargetX, camTargetY, camTargetZ), Math.min(1, dt * 3.2));
+
+    // Look slightly ahead of the player so the spinning hit car shooting forward stays clearly in frame!
+    const lookX = this.hitActor ? THREE.MathUtils.lerp(this.playerX, this.hitActor.x, 0.35) : this.playerX;
+    const lookZ = this.hitActor ? Math.max(-22, THREE.MathUtils.lerp(-2, this.hitActor.z, 0.45)) : -8;
+    this.camera.lookAt(lookX, 0.85, lookZ);
+
+    // Transition cleanly to Game Over screen after ~2.0 seconds of crash drama
+    if (this.crashRealTime >= 2.0) {
+      this.phase = "gameover";
+      this.crashTimer = 0;
+      this.crashFlash = 0;
+      this.emitHud();
+    }
+  }
+
   private updateGameOver(dt: number): void {
     this.crashTimer += dt;
-    this.speed = Math.max(0, this.speed - 28 * dt);
-    this.scrollWorld(this.speed * dt);
-    this.spinPlayerWheels(this.speed * dt);
+    this.speed = Math.max(0, this.speed - 24 * dt);
+    const overScroll = this.speed * dt;
+    this.scrollWorld(overScroll);
+    this.updatePedestrians(dt, overScroll);
+    this.spinPlayerWheels(overScroll * 0.7);
 
-    // Camera shake decay & dramatic pullback angle
+    // Keep hit traffic car drifting softly to rest in the background
+    if (this.hitActor && this.hitActor.active) {
+      this.hitCrashFwdSpeed = Math.max(0, this.hitCrashFwdSpeed - 12 * dt);
+      this.hitActor.z += (this.speed - this.hitCrashFwdSpeed) * dt;
+      this.hitActor.x += this.hitCrashVx * dt;
+      this.hitCrashVx *= Math.max(0, 1 - 2.2 * dt);
+      this.hitCrashYaw += this.hitCrashYawVel * dt;
+      this.hitCrashYawVel *= Math.max(0, 1 - 2.2 * dt);
+      this.hitActor.car.root.position.set(this.hitActor.x, 0, this.hitActor.z);
+      this.hitActor.car.root.rotation.y = this.hitCrashYaw;
+    }
+
+    // Gentle continuing smoke from player hood
+    this.smokeEmitAcc += dt;
+    if (this.smokeEmitAcc >= 0.14) {
+      this.smokeEmitAcc = 0;
+      this.emitSmokePuff(
+        this.playerX + (Math.random() - 0.5) * 0.7,
+        0.72,
+        -1.35,
+        (Math.random() - 0.5) * 0.9,
+        1.7 + Math.random() * 0.8,
+        0,
+        1.3
+      );
+    }
+
+    // Smooth slow orbit around the wrecked Lamborghini
     this.cameraShake = Math.max(0, this.cameraShake - dt * 1.6);
     const sx = (Math.random() - 0.5) * this.cameraShake;
     const sy = (Math.random() - 0.5) * this.cameraShake;
 
-    const targetX = this.playerX + Math.sin(this.crashTimer * 0.55) * 4.5 + sx;
-    const targetY = 3.2 + sy;
-    const targetZ = 8.4;
-    this.camera.position.lerp(this.tmpVec.set(targetX, targetY, targetZ), Math.min(1, dt * 3));
-    this.camera.lookAt(this.playerX, 0.85, -1.5);
+    const targetX = this.playerX + Math.sin(this.crashTimer * 0.42 + this.crashSide * 0.8) * 5.2 + sx;
+    const targetY = 3.4 + sy;
+    const targetZ = 8.9;
+    this.camera.position.lerp(this.tmpVec.set(targetX, targetY, targetZ), Math.min(1, dt * 2.4));
+    this.camera.lookAt(this.playerX, 0.85, -2.5);
+  }
+
+  private initRoadsideBenchesAndTrashcans(props: EnvironmentPropTemplates): void {
+    this.benchPairs = [];
+    const sides: (-1 | 1)[] = [-1, 1];
+    for (const side of sides) {
+      // Stagger left and right starting Z so sides never mirror symmetrically
+      let cursorZ = side === -1 ? -22 : -76;
+      for (let i = 0; i < BENCH_PAIRS_PER_SIDE; i++) {
+        const group = createBenchTrashcanPair(props.bench, props.trashcan, side);
+        group.position.set(side * BENCH_OFFSET_X, SIDEWALK_TOP_Y, cursorZ);
+        this.scene.add(group);
+        this.benchPairs.push({ group, side, z: cursorZ });
+        const gap =
+          BENCH_SPACING_MIN + Math.random() * (BENCH_SPACING_MAX - BENCH_SPACING_MIN);
+        cursorZ -= gap;
+      }
+    }
+  }
+
+  private pickPedestrianLaneX(side: -1 | 1, dirZ: -1 | 1): number {
+    // Separate forward (-Z) and oncoming (+Z) pedestrians cleanly into two sidewalk sub-lanes
+    const laneBase = dirZ === -1 ? PEDESTRIAN_LANE_INNER_X : PEDESTRIAN_LANE_OUTER_X;
+    const jitter = (Math.random() - 0.5) * 0.36;
+    return side * (laneBase + jitter);
+  }
+
+  private initPedestrians(props: EnvironmentPropTemplates): void {
+    this.pedestrians = [];
+    const sides: (-1 | 1)[] = [-1, 1];
+    const span = Math.abs(PEDESTRIAN_SPAWN_AHEAD_MAX_Z) + 18;
+    const step = span / Math.max(1, PEDESTRIANS_PER_SIDE);
+
+    for (const side of sides) {
+      // Stagger initial pedestrian placement across left vs right sidewalks
+      const startOffset = side === -1 ? -10 : -24;
+      for (let i = 0; i < PEDESTRIANS_PER_SIDE; i++) {
+        const dirZ: -1 | 1 = (i + (side === 1 ? 1 : 0)) % 2 === 0 ? -1 : 1;
+        const instance = createPedestrianInstance(props.pedestrian, dirZ);
+        const x = this.pickPedestrianLaneX(side, dirZ);
+        const z = startOffset - i * step + (Math.random() - 0.5) * 9;
+        const walkSpeed =
+          PEDESTRIAN_WALK_SPEED_MIN +
+          Math.random() * (PEDESTRIAN_WALK_SPEED_MAX - PEDESTRIAN_WALK_SPEED_MIN);
+
+        instance.root.position.set(x, SIDEWALK_TOP_Y, z);
+        this.scene.add(instance.root);
+        this.pedestrians.push({ instance, side, dirZ, x, z, walkSpeed });
+      }
+    }
+  }
+
+  private findSafePedestrianRespawnZ(actor: PedestrianActor): number {
+    let candidate =
+      PEDESTRIAN_SPAWN_AHEAD_MIN_Z +
+      Math.random() * (PEDESTRIAN_SPAWN_AHEAD_MAX_Z - PEDESTRIAN_SPAWN_AHEAD_MIN_Z);
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const tooClose = this.pedestrians.some(
+        (other) =>
+          other !== actor &&
+          other.side === actor.side &&
+          Math.abs(other.z - candidate) < PEDESTRIAN_MIN_SPACING_Z
+      );
+      if (!tooClose) return candidate;
+      candidate -= PEDESTRIAN_MIN_SPACING_Z * (0.8 + Math.random() * 0.6);
+    }
+    return candidate;
+  }
+
+  private updatePedestrians(dt: number, scrollDist: number): void {
+    if (this.pedestrians.length === 0) return;
+
+    for (const actor of this.pedestrians) {
+      actor.instance.mixer.update(dt);
+      // Highway scrolls +scrollDist toward camera (+Z);
+      // dirZ = +1 walks toward camera (+Z), dirZ = -1 walks forward down highway (-Z)
+      actor.z += scrollDist + actor.dirZ * actor.walkSpeed * dt;
+
+      if (
+        actor.z > PEDESTRIAN_RECYCLE_BEHIND_Z ||
+        actor.z < PEDESTRIAN_SPAWN_AHEAD_MAX_Z - 60
+      ) {
+        actor.z = this.findSafePedestrianRespawnZ(actor);
+        actor.dirZ = Math.random() < 0.5 ? -1 : 1;
+        actor.x = this.pickPedestrianLaneX(actor.side, actor.dirZ);
+        actor.walkSpeed =
+          PEDESTRIAN_WALK_SPEED_MIN +
+          Math.random() * (PEDESTRIAN_WALK_SPEED_MAX - PEDESTRIAN_WALK_SPEED_MIN);
+        actor.instance.setFacingDirection(actor.dirZ);
+        actor.instance.randomizeAppearance();
+        if (actor.instance.action) {
+          actor.instance.action.timeScale = 0.85 + Math.random() * 0.35;
+        }
+      }
+
+      actor.instance.root.position.set(actor.x, SIDEWALK_TOP_Y, actor.z);
+    }
   }
 
   private scrollWorld(dist: number): void {
@@ -1186,14 +2067,30 @@ export class RacingGameEngine {
       }
       seg.group.position.z = seg.z;
     }
+
+    // Recycle sparse roadside bench + trashcan pairs with fresh staggered spacing per side
+    if (this.benchPairs.length > 0) {
+      for (const pair of this.benchPairs) {
+        pair.z += dist;
+        if (pair.z > BENCH_RECYCLE_BEHIND_Z) {
+          let furthestZ = pair.z;
+          for (const other of this.benchPairs) {
+            if (other.side === pair.side && other !== pair && other.z < furthestZ) {
+              furthestZ = other.z;
+            }
+          }
+          const gap =
+            BENCH_SPACING_MIN + Math.random() * (BENCH_SPACING_MAX - BENCH_SPACING_MIN);
+          pair.z = Math.min(furthestZ, -220) - gap;
+        }
+        pair.group.position.z = pair.z;
+      }
+    }
   }
 
   private spinPlayerWheels(dist: number): void {
     if (!this.playerCar) return;
-    // Inside the Y-PI rotated wrapper, local +X faces world -X, so +rotation.x rolls forward toward world -Z.
-    for (const w of this.playerCar.wheelSpinPivots) {
-      w.pivot.rotation.x += dist / w.radius;
-    }
+    this.playerCar.spinWheels(dist);
   }
 
   private updateTraffic(dt: number): void {
@@ -1205,34 +2102,118 @@ export class RacingGameEngine {
       this.spawnCooldown = (0.58 + Math.random() * 0.58) * paceFactor;
     }
 
+    // Re-trigger horn check smoothly if player holds H / horn button approaching a car
+    if (this.isHornActive) {
+      this.hornRetriggerTimer -= dt;
+      if (this.hornRetriggerTimer <= 0) {
+        this.hornRetriggerTimer = 0.32;
+        this.notifyTrafficOfHorn();
+      }
+    }
+
     const pHalfW = 0.86;
     const pHalfL = 2.05;
     const tHalfW = 0.86;
     const tHalfL = 2.02;
 
+    // Track nearest blinking traffic car for one subtle shared asphalt bounce light
+    let nearestBlinkActor: TrafficActor | null = null;
+    let nearestBlinkDist = 48;
+    let nearestBlinkSideX = 0;
+    const blinkCycleSec = 0.36; // ~2.78 Hz authentic turn-signal cadence
+
     for (const t of this.trafficPool) {
       if (!t.active) continue;
 
-      const relSpeed = this.speed - t.speed;
+      // Decay reaction cooldown & temporary hazard speed nudge
+      if (t.reactCooldown > 0) t.reactCooldown = Math.max(0, t.reactCooldown - dt);
+      if (t.speedBoost > 0) t.speedBoost = Math.max(0, t.speedBoost - dt * 2.2);
+
+      // Update lane-change AI maneuver with natural reaction delay & smooth yaw
+      let targetYaw = 0;
+      if (t.targetLaneIndex !== t.laneIndex) {
+        if (t.laneChangeDelay > 0) {
+          t.laneChangeDelay -= dt;
+        } else {
+          t.laneChangeProgress = Math.min(1, t.laneChangeProgress + dt / t.laneChangeDuration);
+          const p = t.laneChangeProgress;
+          // Smoothstep ease-in-out
+          const eased = p * p * (3 - 2 * p);
+          const targetX = LANE_CENTERS[t.targetLaneIndex];
+          t.x = t.laneChangeStartX + (targetX - t.laneChangeStartX) * eased;
+
+          // Subtle realistic steering yaw: turns gently toward target lane, then straightens out
+          const dir = targetX > t.laneChangeStartX ? -1 : 1; // +rotation.y turns left (-X) in -Z-facing space
+          targetYaw = dir * Math.sin(p * Math.PI) * 0.145;
+
+          if (p >= 1) {
+            t.x = targetX;
+            t.laneIndex = t.targetLaneIndex;
+            t.laneChangeProgress = 0;
+            t.blinkerOffDelay = 0.35; // Keep blinker on briefly after settling in new lane
+          }
+        }
+      } else if (t.blinkerOffDelay > 0) {
+        t.blinkerOffDelay -= dt;
+        if (t.blinkerOffDelay <= 0 && t.blinker !== "hazard") {
+          t.blinker = "none";
+        }
+      }
+
+      // Update hazard flash timer
+      if (t.blinker === "hazard") {
+        t.hazardTimeLeft -= dt;
+        if (t.hazardTimeLeft <= 0) {
+          t.blinker = "none";
+        }
+      }
+
+      // Update built-in left/right ambar turn signal emissive pulsing
+      const isBlinking = t.blinker !== "none";
+      if (isBlinking) {
+        t.blinkerTimer += dt;
+        const lit = Math.floor(t.blinkerTimer / (blinkCycleSec * 0.5)) % 2 === 0;
+        const leftOn = lit && (t.blinker === "left" || t.blinker === "hazard");
+        const rightOn = lit && (t.blinker === "right" || t.blinker === "hazard");
+        if (t.car.blinkerLeftMat) t.car.blinkerLeftMat.emissiveIntensity = leftOn ? 3.8 : 0;
+        if (t.car.blinkerRightMat) t.car.blinkerRightMat.emissiveIntensity = rightOn ? 3.8 : 0;
+
+        if ((leftOn || rightOn) && t.z < 6 && t.z > -nearestBlinkDist) {
+          nearestBlinkActor = t;
+          nearestBlinkDist = Math.abs(t.z);
+          nearestBlinkSideX = t.blinker === "left" ? -0.95 : t.blinker === "right" ? 0.95 : 0;
+        }
+      } else {
+        if (t.car.blinkerLeftMat && t.car.blinkerLeftMat.emissiveIntensity !== 0) {
+          t.car.blinkerLeftMat.emissiveIntensity = 0;
+        }
+        if (t.car.blinkerRightMat && t.car.blinkerRightMat.emissiveIntensity !== 0) {
+          t.car.blinkerRightMat.emissiveIntensity = 0;
+        }
+      }
+
+      const effectiveSpeed = t.speed + t.speedBoost;
+      const relSpeed = this.speed - effectiveSpeed;
       t.z += relSpeed * dt;
 
       if (t.z > TRAFFIC_DESPAWN_Z || t.z < TRAFFIC_SPAWN_MAX_Z - 40) {
         t.active = false;
+        t.blinker = "none";
         t.car.root.visible = false;
         continue;
       }
 
-      const tx = LANE_CENTERS[t.lane];
-      t.car.root.position.set(tx, 0, t.z);
+      t.car.root.position.set(t.x, 0, t.z);
+      t.car.root.rotation.y += (targetYaw - t.car.root.rotation.y) * Math.min(1, dt * 12);
 
       // Spin traffic GTR wheels smoothly based on its forward speed
-      const tDist = t.speed * dt;
+      const tDist = effectiveSpeed * dt;
       for (const w of t.car.wheelSpinPivots) {
         w.pivot.rotation.x += tDist / w.radius;
       }
 
-      // Collision check against player Lamborghini
-      const dx = Math.abs(this.playerX - tx);
+      // Collision check against player Lamborghini using live t.x!
+      const dx = Math.abs(this.playerX - t.x);
       const dz = Math.abs(0 - t.z);
 
       if (dx < pHalfW + tHalfW && dz < pHalfL + tHalfL) {
@@ -1258,26 +2239,82 @@ export class RacingGameEngine {
         });
       }
     }
+
+    if (nearestBlinkActor) {
+      this.blinkerBounceLight.position.set(
+        nearestBlinkActor.x + nearestBlinkSideX,
+        0.72,
+        nearestBlinkActor.z + 2.15
+      );
+      this.blinkerBounceLight.intensity = 6.5;
+    } else {
+      this.blinkerBounceLight.intensity = 0;
+    }
   }
 
   private handleCrash(hitActor: TrafficActor): void {
-    this.phase = "gameover";
+    // Enter cinematic 'crashing' sequence instead of instantly freezing into Game Over
+    this.phase = "crashing";
     this.isNitroActive = false;
-    this.cameraShake = 0.72;
+    this.stopHorn();
+    this.cameraShake = 0.88;
     this.crashTimer = 0;
+    this.crashRealTime = 0;
+    this.crashFlash = 1.0;
+    this.smokeEmitAcc = 0;
+
+    // Horizontal offset determines which side was struck
+    const dx = hitActor.x - this.playerX;
+    this.crashSide = dx >= 0 ? 1 : -1;
+    const impactSpeed = Math.max(24, this.speed);
+
+    // Player car keeps sliding forward with momentum, dipping nose & gently fishtailing
+    this.speed = Math.max(16, impactSpeed * 0.62);
+    this.playerCrashVx = -this.crashSide * (3.2 + Math.min(3.5, Math.abs(dx) * 1.8));
+    this.playerCrashPitch = -0.095; // nose dive on impact
+    this.playerCrashRoll = this.crashSide * 0.16;
+    this.playerCrashYaw = this.bodyRoll * 0.5;
+    this.playerCrashYawTarget = -this.crashSide * (0.28 + Math.random() * 0.14);
+
+    // Launch hit traffic car noticeably FASTER ahead of the player so it shoots forward & spins out
+    this.hitActor = hitActor;
+    hitActor.blinker = "hazard";
+    hitActor.hazardTimeLeft = 2.5;
+    hitActor.blinkerTimer = 0;
+    this.hitCrashFwdSpeed = impactSpeed * 0.96 + 15;
+    this.hitCrashVx = this.crashSide * (5.6 + Math.min(4.8, (1.8 - Math.abs(dx)) * 2.2 + Math.random() * 2.0));
+    this.hitCrashY = 0.08;
+    this.hitCrashVy = 3.1 + Math.random() * 1.3;
+    this.hitCrashYaw = hitActor.car.root.rotation.y;
+    this.hitCrashYawVel = -this.crashSide * (3.6 + Math.random() * 2.2);
+    this.hitCrashPitch = 0.11; // rear lift from rear-end shunt
+    this.hitCrashRoll = -this.crashSide * 0.2;
+    this.hitCrashGuardrailCooldown = 0.1;
 
     if (this.playerCar) {
       this.playerCar.nitroFlames.visible = false;
-      this.playerCar.bodyTilt.rotation.z = this.playerX < LANE_CENTERS[hitActor.lane] ? 0.14 : -0.14;
-      this.playerCar.bodyTilt.rotation.y = this.playerX < LANE_CENTERS[hitActor.lane] ? 0.18 : -0.18;
     }
 
-    const impactX = (this.playerX + LANE_CENTERS[hitActor.lane]) * 0.5;
-    this.triggerCrashSparks(impactX, 0.9, hitActor.z * 0.5);
+    // Burst glowing orange/yellow sparks + initial smoke puffs at exact collision point
+    const impactX = (this.playerX + hitActor.x) * 0.5;
+    const impactZ = hitActor.z * 0.52;
+    this.triggerSparkBurst(impactX, 0.78, impactZ, 64, 21);
+    for (let i = 0; i < 12; i++) {
+      this.emitSmokePuff(
+        impactX + (Math.random() - 0.5) * 1.4,
+        0.55 + Math.random() * 0.6,
+        impactZ + (Math.random() - 0.5) * 1.2,
+        (Math.random() - 0.5) * 3.8,
+        1.4 + Math.random() * 2.2,
+        (Math.random() - 0.5) * 3.0,
+        1.05 + Math.random() * 0.35
+      );
+    }
+
     this.audio.playCrash();
     this.audio.updateEngine(0, false, false);
 
-    // Persist best score
+    // Persist best score immediately so progress is never lost
     const finalScore = Math.floor(this.score);
     if (finalScore > this.bestScore) {
       this.bestScore = finalScore;
@@ -1359,12 +2396,49 @@ export class RacingGameEngine {
     }
   }
 
+  private updateSmokeParticles(dt: number): void {
+    let anyAlive = false;
+    for (let i = 0; i < this.smokeData.length; i++) {
+      const p = this.smokeData[i];
+      if (p.life >= p.maxLife) {
+        this.smokePositions[i * 3 + 1] = -999;
+        continue;
+      }
+      anyAlive = true;
+      p.life += dt;
+      p.vx *= Math.max(0, 1 - 1.4 * dt);
+      p.vz *= Math.max(0, 1 - 1.1 * dt);
+      this.smokePositions[i * 3] += p.vx * dt;
+      this.smokePositions[i * 3 + 1] += p.vy * dt;
+      this.smokePositions[i * 3 + 2] += p.vz * dt;
+    }
+    (this.smokePoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    if (!anyAlive) {
+      this.smokeActive = false;
+      this.smokePoints.visible = false;
+    }
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener("resize", this.handleResize);
     this.resizeObserver?.disconnect();
     this.audio.dispose();
+    this.playerCars.forEach((car) => car.dispose());
+    this.playerCars.clear();
+    this.playerCar = null;
+    for (const p of this.pedestrians) {
+      this.scene.remove(p.instance.root);
+      p.instance.dispose();
+    }
+    this.pedestrians = [];
+    for (const bp of this.benchPairs) {
+      this.scene.remove(bp.group);
+    }
+    this.benchPairs = [];
+    this.envPropTemplates?.dispose();
+    this.envPropTemplates = null;
     this.roadTextures?.dispose();
     this.skyTextures.forEach((t) => t.dispose());
     this.envTextures.forEach((t) => t.dispose());

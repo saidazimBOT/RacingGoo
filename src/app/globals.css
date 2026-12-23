@@ -83,3 +83,49 @@
   );
   animation: speedLineFade 0.25s ease-in-out infinite;
 }
+
+.tuning-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.tuning-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.tuning-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tuning-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.22);
+  border-radius: 9999px;
+}
+
+@keyframes gameOverFadeIn {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-gameover-in {
+  animation: gameOverFadeIn 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes overlayBackdropFade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.animate-backdrop-in {
+  animation: overlayBackdropFade 0.35s ease-out forwards;
+}

@@ -1,22 +1,32 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { CAR_TARGET_LENGTH, TRAFFIC_COLORS } from "./constants";
+import { CAR_TARGET_LENGTH, getPlayerCarConfig, TRAFFIC_COLORS } from "./constants";
 import { createSoftGlowTexture } from "./textures";
+import { getBodyColorPreset, getWheelColorPreset } from "./tuning";
+import { BodyColorId, PlayerCarConfig, PlayerCarId, WheelColorId } from "./types";
 
 export interface NormalizedPlayerCar {
+  id: PlayerCarId;
   root: THREE.Group;
   bodyTilt: THREE.Group;
   wheelSpinPivots: { pivot: THREE.Group; radius: number }[];
   wheelSteerPivots: THREE.Group[];
   headlightSpots: THREE.SpotLight[];
   nitroFlames: THREE.Group;
+  revFlames: THREE.Group;
   size: THREE.Vector3;
+  spinWheels: (dist: number) => void;
+  applyBodyColor: (colorId: BodyColorId) => void;
+  applyWheelColor: (colorId: WheelColorId) => void;
+  dispose: () => void;
 }
 
 export interface NormalizedTrafficCar {
   root: THREE.Group;
   wheelSpinPivots: { pivot: THREE.Group; radius: number }[];
   chassisMaterials: THREE.MeshStandardMaterial[];
+  blinkerLeftMat: THREE.MeshStandardMaterial | null;
+  blinkerRightMat: THREE.MeshStandardMaterial | null;
   size: THREE.Vector3;
 }
 
@@ -32,7 +42,7 @@ export interface TrafficTemplate {
   sharedTireMat: THREE.MeshStandardMaterial;
 }
 
-const loader = new GLTFLoader();
+const defaultLoader = new GLTFLoader();
 
 function normalizeModelToRoad(model: THREE.Object3D, targetLength: number): {
   wrapper: THREE.Group;
@@ -71,10 +81,12 @@ function normalizeModelToRoad(model: THREE.Object3D, targetLength: number): {
 }
 
 // Re-center a mesh's baked vertices into a dedicated pivot group located at its axle center
+// Optionally split wheel triangles into rim (group 0) and rubber tire (group 1) along the rim lip radius
 function setupWheelPivotFromMesh(
   mesh: THREE.Mesh,
   modelScale: number,
-  addSteerPivot: boolean
+  addSteerPivot: boolean,
+  wheelMaterials?: [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial]
 ): { spinPivot: THREE.Group; steerPivot?: THREE.Group; radius: number } {
   const geo = mesh.geometry;
   geo.computeBoundingBox();
@@ -85,6 +97,46 @@ function setupWheelPivotFromMesh(
 
   const centeredGeo = geo.clone();
   centeredGeo.translate(-center.x, -center.y, -center.z);
+
+  if (wheelMaterials && centeredGeo.index) {
+    const pos = centeredGeo.getAttribute("position");
+    const idx = centeredGeo.index;
+    const rimIndices: number[] = [];
+    const tireIndices: number[] = [];
+    // Measured seam on player.glb wheels: rim lip ends ~0.72..0.75, tire sidewall starts ~0.78
+    const rimCutoff = localRadius * 0.76;
+
+    for (let i = 0; i < idx.count; i += 3) {
+      const a = idx.getX(i);
+      const b = idx.getX(i + 1);
+      const c = idx.getX(i + 2);
+      const ra = Math.hypot(pos.getY(a), pos.getZ(a));
+      const rb = Math.hypot(pos.getY(b), pos.getZ(b));
+      const rc = Math.hypot(pos.getY(c), pos.getZ(c));
+      const avgR = (ra + rb + rc) / 3;
+      if (avgR < rimCutoff) {
+        rimIndices.push(a, b, c);
+      } else {
+        tireIndices.push(a, b, c);
+      }
+    }
+
+    if (rimIndices.length > 0 && tireIndices.length > 0) {
+      const combined = new (idx.count > 65535 ? Uint32Array : Uint16Array)(
+        rimIndices.length + tireIndices.length
+      );
+      combined.set(rimIndices, 0);
+      combined.set(tireIndices, rimIndices.length);
+      centeredGeo.setIndex(new THREE.BufferAttribute(combined, 1));
+      centeredGeo.clearGroups();
+      centeredGeo.addGroup(0, rimIndices.length, 0);
+      centeredGeo.addGroup(rimIndices.length, tireIndices.length, 1);
+      mesh.material = wheelMaterials;
+    } else {
+      mesh.material = wheelMaterials[0];
+    }
+  }
+
   mesh.geometry = centeredGeo;
 
   const spinPivot = new THREE.Group();
@@ -107,6 +159,102 @@ function setupWheelPivotFromMesh(
     parent.add(spinPivot);
     return { spinPivot, radius: worldRadius };
   }
+}
+
+// Selectively recolor ONLY the yellow/amber body paint on player.glb's diffuse atlas
+// while preserving carbon vents, grilles, taillights, headlights, and the Lamborghini emblem.
+function buildRecoloredBodyTexture(
+  sourceTex: THREE.Texture,
+  colorId: BodyColorId
+): THREE.CanvasTexture | null {
+  const img = sourceTex.image as CanvasImageSource & { width?: number; height?: number };
+  if (!img || !img.width || !img.height || typeof document === "undefined") return null;
+
+  const preset = getBodyColorPreset(colorId);
+  const maxDim = 1024;
+  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * scale));
+  const h = Math.max(1, Math.round(img.height * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+
+  ctx.drawImage(img, 0, 0, w, h);
+  const imageData = ctx.getImageData(0, 0, w, h);
+  const d = imageData.data;
+
+  const targetR = (preset.hex >> 16) & 0xff;
+  const targetG = (preset.hex >> 8) & 0xff;
+  const targetB = preset.hex & 0xff;
+  const bright = preset.brightness;
+
+  // Keep the small Lamborghini nose bull emblem untouched
+  const emblemMinX = w * 0.222;
+  const emblemMaxX = w * 0.258;
+  const emblemMinY = h * 0.032;
+  const emblemMaxY = h * 0.068;
+
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+
+    const max = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const min = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const delta = max - min;
+    if (max < 85 || delta < 42) continue;
+
+    // Fast saturation check (HSV saturation)
+    const sat = delta / max;
+    if (sat < 0.42) continue;
+
+    // Fast hue check for the Aventador's warm yellow/amber paint (~28°..62°)
+    let hue = 0;
+    if (max === r) {
+      hue = ((g - b) / delta + (g < b ? 6 : 0)) * 60;
+    } else if (max === g) {
+      hue = ((b - r) / delta + 2) * 60;
+    } else {
+      hue = ((r - g) / delta + 4) * 60;
+    }
+    if (hue < 24 || hue > 66) continue;
+
+    // Preserve the small Lamborghini nose emblem
+    const px = (i >> 2) % w;
+    const py = Math.floor((i >> 2) / w);
+    if (px >= emblemMinX && px <= emblemMaxX && py >= emblemMinY && py <= emblemMaxY) {
+      continue;
+    }
+
+    // Soft feather at the edges of the yellow hue range so transitions stay silky smooth
+    const lum = Math.min(1.22, Math.max(0.35, (0.299 * r + 0.587 * g + 0.114 * b) / 192));
+    const nr = Math.min(255, Math.max(0, targetR * lum * bright));
+    const ng = Math.min(255, Math.max(0, targetG * lum * bright));
+    const nb = Math.min(255, Math.max(0, targetB * lum * bright));
+
+    let blend = 1.0;
+    if (hue < 31) blend = (hue - 24) / 7;
+    else if (hue > 58) blend = (66 - hue) / 8;
+    if (sat < 0.52) blend *= (sat - 0.42) / 0.1;
+
+    d[i] = Math.round(r + (nr - r) * blend);
+    d[i + 1] = Math.round(g + (ng - g) * blend);
+    d[i + 2] = Math.round(b + (nb - b) * blend);
+  }
+
+  ctx.putImageData(imageData, 0, 0);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.flipY = sourceTex.flipY;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = sourceTex.wrapS;
+  tex.wrapT = sourceTex.wrapT;
+  tex.anisotropy = sourceTex.anisotropy;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 // Re-center a multi-mesh wheel group (like traffic.glb Circle/Circle.001/Circle.002/Circle.003)
@@ -149,10 +297,12 @@ function setupWheelPivotFromObject(
 }
 
 export async function loadPlayerCar(
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
 ): Promise<NormalizedPlayerCar> {
+  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
   const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-    loader.load(
+    gltfLoader.load(
       "/models/player.glb",
       (data) => resolve(data),
       (evt) => {
@@ -164,41 +314,77 @@ export async function loadPlayerCar(
 
   const model = gltf.scene;
   const wheelMeshes: { mesh: THREE.Mesh; isFront: boolean }[] = [];
+  let bodyMat: THREE.MeshStandardMaterial | null = null;
+  let originalBodyMap: THREE.Texture | null = null;
+  let originalBodyMetalRoughMap: THREE.Texture | null = null;
+  let wheelRimMat: THREE.MeshStandardMaterial | null = null;
+  let wheelTireMat: THREE.MeshStandardMaterial | null = null;
+  let originalWheelMap: THREE.Texture | null = null;
+  let originalWheelMetalRoughMap: THREE.Texture | null = null;
 
   model.traverse((child) => {
     if (child instanceof THREE.Mesh) {
       child.castShadow = true;
       child.receiveShadow = true;
 
-      // Enhance materials for crisp automotive paint & glossy dark tinted glass
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      mats.forEach((m) => {
-        if (m instanceof THREE.MeshStandardMaterial) {
-          if (m.name.toLowerCase().includes("glass")) {
-            m.color.setHex(0x0b1220);
-            m.metalness = 0.92;
-            m.roughness = 0.08;
-            m.transparent = true;
-            m.opacity = 0.88;
-            m.envMapIntensity = 1.8;
-          } else {
-            // Preserve embedded Lamborghini textures, sharpen clearcoat-like specular response
-            m.metalness = Math.min(0.82, Math.max(0.55, m.metalness));
-            m.roughness = Math.min(0.32, m.roughness * 0.38);
-            m.envMapIntensity = 1.45;
-          }
-          m.needsUpdate = true;
-        }
-      });
-
       const name = child.name;
-      if (
+      const isWheel =
         name === "Lamborghini_Aventador_Wheel_FL" ||
         name === "Lamborghini_Aventador_Wheel_FR" ||
         name === "Lamborghini_Aventador_Wheel_RL" ||
-        name === "Lamborghini_Aventador_Wheel_RR"
-      ) {
+        name === "Lamborghini_Aventador_Wheel_RR";
+      const isBody = name === "Lamborghini_Aventador_Body";
+
+      // Clone materials separately for body vs wheels because player.glb shares one material for both!
+      if (isBody && child.material instanceof THREE.MeshStandardMaterial) {
+        const clonedBody = child.material.clone();
+        clonedBody.metalness = 0.68;
+        clonedBody.roughness = 0.22;
+        clonedBody.envMapIntensity = 1.5;
+        clonedBody.needsUpdate = true;
+        child.material = clonedBody;
+        bodyMat = clonedBody;
+        originalBodyMap = clonedBody.map;
+        originalBodyMetalRoughMap = clonedBody.metalnessMap ?? clonedBody.roughnessMap ?? null;
+      } else if (isWheel && child.material instanceof THREE.MeshStandardMaterial) {
+        if (!wheelRimMat || !wheelTireMat) {
+          wheelRimMat = child.material.clone();
+          wheelRimMat.name = "Aventador_Wheel_Rim";
+          wheelRimMat.metalness = 0.68;
+          wheelRimMat.roughness = 0.28;
+          wheelRimMat.envMapIntensity = 1.4;
+          wheelRimMat.needsUpdate = true;
+          originalWheelMap = wheelRimMat.map;
+          originalWheelMetalRoughMap = wheelRimMat.metalnessMap ?? wheelRimMat.roughnessMap ?? null;
+
+          wheelTireMat = child.material.clone();
+          wheelTireMat.name = "Aventador_Wheel_Tire";
+          wheelTireMat.metalness = 0.08;
+          wheelTireMat.roughness = 0.88;
+          wheelTireMat.envMapIntensity = 0.45;
+          wheelTireMat.needsUpdate = true;
+        }
         wheelMeshes.push({ mesh: child, isFront: name.endsWith("_FL") || name.endsWith("_FR") });
+      } else {
+        // Enhance glass & any other materials
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        mats.forEach((m) => {
+          if (m instanceof THREE.MeshStandardMaterial) {
+            if (m.name.toLowerCase().includes("glass")) {
+              m.color.setHex(0x0b1220);
+              m.metalness = 0.92;
+              m.roughness = 0.08;
+              m.transparent = true;
+              m.opacity = 0.88;
+              m.envMapIntensity = 1.8;
+            } else {
+              m.metalness = Math.min(0.82, Math.max(0.55, m.metalness));
+              m.roughness = Math.min(0.32, m.roughness * 0.38);
+              m.envMapIntensity = 1.45;
+            }
+            m.needsUpdate = true;
+          }
+        });
       }
     }
   });
@@ -206,13 +392,75 @@ export async function loadPlayerCar(
   const { wrapper, scale, size } = normalizeModelToRoad(model, CAR_TARGET_LENGTH);
 
   // Set up wheel pivots cleanly AFTER scaling (local geometry coords are pre-scale)
+  // Also split rim/spoke vs rubber tire triangles so rim colors stay crisp and tires stay black.
   const wheelSpinPivots: { pivot: THREE.Group; radius: number }[] = [];
   const wheelSteerPivots: THREE.Group[] = [];
+  const wheelMatPair: [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial] | undefined =
+    wheelRimMat && wheelTireMat ? [wheelRimMat, wheelTireMat] : undefined;
+
   for (const wm of wheelMeshes) {
-    const res = setupWheelPivotFromMesh(wm.mesh, scale, wm.isFront);
+    const res = setupWheelPivotFromMesh(wm.mesh, scale, wm.isFront, wheelMatPair);
     wheelSpinPivots.push({ pivot: res.spinPivot, radius: res.radius });
     if (res.steerPivot) wheelSteerPivots.push(res.steerPivot);
   }
+
+  // Cache recolored body textures so switching swatches is instantaneous
+  const bodyTexCache = new Map<BodyColorId, THREE.CanvasTexture>();
+
+  const applyBodyColor = (colorId: BodyColorId): void => {
+    if (!bodyMat) return;
+    const preset = getBodyColorPreset(colorId);
+    if (preset.isOriginal || !originalBodyMap) {
+      bodyMat.map = originalBodyMap;
+      bodyMat.color.setHex(0xffffff);
+      bodyMat.metalnessMap = originalBodyMetalRoughMap;
+      bodyMat.roughnessMap = originalBodyMetalRoughMap;
+    } else {
+      let cached = bodyTexCache.get(colorId);
+      if (!cached) {
+        const built = buildRecoloredBodyTexture(originalBodyMap, colorId);
+        if (built) {
+          bodyTexCache.set(colorId, built);
+          cached = built;
+        }
+      }
+      if (cached) {
+        bodyMat.map = cached;
+        bodyMat.color.setHex(0xffffff);
+      } else {
+        bodyMat.map = null;
+        bodyMat.color.setHex(preset.hex);
+      }
+      // Clear texture-baked metallic/roughness so matte black & pearl white read accurately
+      bodyMat.metalnessMap = null;
+      bodyMat.roughnessMap = null;
+    }
+    bodyMat.metalness = preset.metalness;
+    bodyMat.roughness = preset.roughness;
+    bodyMat.envMapIntensity = preset.envMapIntensity;
+    bodyMat.needsUpdate = true;
+  };
+
+  const applyWheelColor = (colorId: WheelColorId): void => {
+    if (!wheelRimMat) return;
+    const preset = getWheelColorPreset(colorId);
+    if (preset.isOriginal) {
+      wheelRimMat.map = originalWheelMap;
+      wheelRimMat.color.setHex(0xffffff);
+      wheelRimMat.metalnessMap = originalWheelMetalRoughMap;
+      wheelRimMat.roughnessMap = originalWheelMetalRoughMap;
+    } else {
+      // Remove dark atlas map on rim geometry so forged gold, chrome, red, blue & white gleam cleanly
+      wheelRimMat.map = null;
+      wheelRimMat.metalnessMap = null;
+      wheelRimMat.roughnessMap = null;
+      wheelRimMat.color.setHex(preset.hex);
+    }
+    wheelRimMat.metalness = preset.metalness;
+    wheelRimMat.roughness = preset.roughness;
+    wheelRimMat.envMapIntensity = preset.envMapIntensity;
+    wheelRimMat.needsUpdate = true;
+  };
 
   // Build hierarchical root -> bodyTilt -> wrapper so steering tilts/rolls car cleanly
   const root = new THREE.Group();
@@ -287,22 +535,682 @@ export async function loadPlayerCar(
   }
   bodyTilt.add(nitroFlames);
 
+  // Subtle amber/orange exhaust backfire flames for Tuning panel "Gaz berib ko'rish" rev pops
+  const revFlames = new THREE.Group();
+  revFlames.visible = false;
+  const revOuterGeo = new THREE.ConeGeometry(0.1, 0.72, 10);
+  revOuterGeo.rotateX(Math.PI / 2);
+  const revInnerGeo = new THREE.ConeGeometry(0.055, 0.45, 8);
+  revInnerGeo.rotateX(Math.PI / 2);
+  const revOuterMat = new THREE.MeshBasicMaterial({
+    color: 0xff6a00,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const revInnerMat = new THREE.MeshBasicMaterial({
+    color: 0xfff3b0,
+    transparent: true,
+    opacity: 0.96,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  for (const offset of [-0.18, -0.06, 0.06, 0.18]) {
+    const rf = new THREE.Group();
+    const outer = new THREE.Mesh(revOuterGeo, revOuterMat);
+    outer.position.z = 0.35;
+    const inner = new THREE.Mesh(revInnerGeo, revInnerMat);
+    inner.position.z = 0.22;
+    rf.add(outer, inner);
+    rf.position.set(offset, 0.34, size.z * 0.49);
+    revFlames.add(rf);
+  }
+  bodyTilt.add(revFlames);
+
+  const dispose = () => {
+    bodyTexCache.forEach((t) => t.dispose());
+    bodyTexCache.clear();
+    bodyMat?.dispose();
+    wheelRimMat?.dispose();
+    wheelTireMat?.dispose();
+    shadowGeo.dispose();
+    shadowMat.dispose();
+    shadowTex.dispose();
+    flameOuterGeo.dispose();
+    flameInnerGeo.dispose();
+    flameOuterMat.dispose();
+    flameInnerMat.dispose();
+    revOuterGeo.dispose();
+    revInnerGeo.dispose();
+    revOuterMat.dispose();
+    revInnerMat.dispose();
+  };
+
+  const spinWheels = (dist: number) => {
+    // Inside the Y-PI rotated wrapper, local +X faces world -X, so +rotation.x rolls forward toward world -Z.
+    for (const w of wheelSpinPivots) {
+      w.pivot.rotation.x += dist / w.radius;
+    }
+  };
+
   return {
+    id: "lambo",
     root,
     bodyTilt,
     wheelSpinPivots,
     wheelSteerPivots,
     headlightSpots,
     nitroFlames,
+    revFlames,
     size,
+    spinWheels,
+    applyBodyColor,
+    applyWheelColor,
+    dispose,
   };
 }
 
-export async function loadTrafficTemplate(
-  onProgress?: (pct: number) => void
-): Promise<TrafficTemplate> {
+// Compute a tight vertex-level bounding box of `obj` in `space`'s local coordinate frame.
+// Essential for models with baked quaternion rotations where AABB corners inflate bounds.
+function computeTightBoxInSpace(obj: THREE.Object3D, space: THREE.Object3D): THREE.Box3 {
+  space.updateMatrixWorld(true);
+  obj.updateMatrixWorld(true);
+  const invSpace = new THREE.Matrix4().copy(space.matrixWorld).invert();
+  const relMatrix = new THREE.Matrix4();
+  const v = new THREE.Vector3();
+  const box = new THREE.Box3();
+
+  obj.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    const pos = child.geometry.getAttribute("position");
+    if (!pos) return;
+    relMatrix.multiplyMatrices(invSpace, child.matrixWorld);
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(relMatrix);
+      box.expandByPoint(v);
+    }
+  });
+
+  return box;
+}
+
+// Shared helper to attach grounding shadow, invisible weather SpotLights, Nitro flames, and Rev flames
+function buildPlayerCarRig(
+  carId: PlayerCarId,
+  wrapper: THREE.Group,
+  size: THREE.Vector3
+): {
+  root: THREE.Group;
+  bodyTilt: THREE.Group;
+  headlightSpots: THREE.SpotLight[];
+  nitroFlames: THREE.Group;
+  revFlames: THREE.Group;
+  disposeRig: () => void;
+} {
+  const root = new THREE.Group();
+  root.name = `PlayerCarRoot_${carId}`;
+  const bodyTilt = new THREE.Group();
+  bodyTilt.name = `PlayerCarTilt_${carId}`;
+  bodyTilt.add(wrapper);
+  root.add(bodyTilt);
+
+  // Ground contact shadow blob under car for extra grounding even on fast mobile GPUs
+  const shadowGeo = new THREE.PlaneGeometry(size.x * 1.15, size.z * 1.1);
+  const shadowTex = createSoftGlowTexture("rgba(0,0,0,0.88)", "rgba(0,0,0,0.45)");
+  const shadowMat = new THREE.MeshBasicMaterial({
+    color: 0x000000,
+    map: shadowTex,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+  });
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.position.set(0, 0.02, 0);
+  root.add(contactShadow);
+
+  // Invisible SpotLights only to illuminate the road ahead in Rainy/Snowy weather
+  // (zero visible placeholder meshes attached to the car)
+  const headlightSpots: THREE.SpotLight[] = [];
+  const frontZ = -size.z * 0.47;
+  const hlY = size.y * 0.56;
+  const hlX = size.x * 0.34;
+
+  for (const side of [-1, 1]) {
+    const spot = new THREE.SpotLight(0xedf6ff, 0, 52, Math.PI * 0.21, 0.58, 1.25);
+    spot.position.set(side * hlX, hlY + 0.12, frontZ - 0.1);
+    spot.target.position.set(side * hlX * 0.9, 0.0, frontZ - 28);
+    bodyTilt.add(spot);
+    bodyTilt.add(spot.target);
+    headlightSpots.push(spot);
+  }
+
+  // Dual electric-blue Nitro exhaust flames
+  const nitroFlames = new THREE.Group();
+  nitroFlames.visible = false;
+  const flameOuterGeo = new THREE.ConeGeometry(0.14, 1.35, 10);
+  flameOuterGeo.rotateX(Math.PI / 2);
+  const flameInnerGeo = new THREE.ConeGeometry(0.08, 0.9, 8);
+  flameInnerGeo.rotateX(Math.PI / 2);
+  const flameOuterMat = new THREE.MeshBasicMaterial({
+    color: 0x0ea5e9,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const flameInnerMat = new THREE.MeshBasicMaterial({
+    color: 0xe0f2fe,
+    transparent: true,
+    opacity: 0.95,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+
+  const pipeSpread = Math.min(0.42, size.x * 0.22);
+  for (const frac of [-1, -0.32, 0.32, 1]) {
+    const f = new THREE.Group();
+    const outer = new THREE.Mesh(flameOuterGeo, flameOuterMat);
+    outer.position.z = 0.65;
+    const inner = new THREE.Mesh(flameInnerGeo, flameInnerMat);
+    inner.position.z = 0.42;
+    f.add(outer, inner);
+    f.position.set(frac * pipeSpread, Math.max(0.24, size.y * 0.26), size.z * 0.48);
+    nitroFlames.add(f);
+  }
+  bodyTilt.add(nitroFlames);
+
+  // Amber/orange exhaust backfire flames for Tuning panel "Gaz berib ko'rish" rev pops
+  const revFlames = new THREE.Group();
+  revFlames.visible = false;
+  const revOuterGeo = new THREE.ConeGeometry(0.1, 0.72, 10);
+  revOuterGeo.rotateX(Math.PI / 2);
+  const revInnerGeo = new THREE.ConeGeometry(0.055, 0.45, 8);
+  revInnerGeo.rotateX(Math.PI / 2);
+  const revOuterMat = new THREE.MeshBasicMaterial({
+    color: 0xff6a00,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const revInnerMat = new THREE.MeshBasicMaterial({
+    color: 0xfff3b0,
+    transparent: true,
+    opacity: 0.96,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  for (const frac of [-1, -0.32, 0.32, 1]) {
+    const rf = new THREE.Group();
+    const outer = new THREE.Mesh(revOuterGeo, revOuterMat);
+    outer.position.z = 0.35;
+    const inner = new THREE.Mesh(revInnerGeo, revInnerMat);
+    inner.position.z = 0.22;
+    rf.add(outer, inner);
+    rf.position.set(frac * pipeSpread * 0.85, Math.max(0.24, size.y * 0.26), size.z * 0.49);
+    revFlames.add(rf);
+  }
+  bodyTilt.add(revFlames);
+
+  const disposeRig = () => {
+    shadowGeo.dispose();
+    shadowMat.dispose();
+    shadowTex.dispose();
+    flameOuterGeo.dispose();
+    flameInnerGeo.dispose();
+    flameOuterMat.dispose();
+    flameInnerMat.dispose();
+    revOuterGeo.dispose();
+    revInnerGeo.dispose();
+    revOuterMat.dispose();
+    revInnerMat.dispose();
+  };
+
+  return { root, bodyTilt, headlightSpots, nitroFlames, revFlames, disposeRig };
+}
+
+// Wrap each wheel object (Mesh or multi-primitive Group) in an axis-aligned pivot THREE.Group
+// centered at its tight Box3 center in normalized car-local space (-Z forward, +X right, +Y up)
+// so rotating around X never wobbles.
+function wrapWheelsInCarSpace(
+  wrapper: THREE.Group,
+  wheelObjects: THREE.Object3D[]
+): {
+  wheelSpinPivots: { pivot: THREE.Group; radius: number }[];
+  wheelSteerPivots: THREE.Group[];
+} {
+  const wheelSpinPivots: { pivot: THREE.Group; radius: number }[] = [];
+  const wheelSteerPivots: THREE.Group[] = [];
+
+  wrapper.updateMatrixWorld(true);
+
+  const wheelInfos = wheelObjects.map((obj) => {
+    const box = computeTightBoxInSpace(obj, wrapper);
+    const center = box.getCenter(new THREE.Vector3());
+    const sz = box.getSize(new THREE.Vector3());
+    const radius = Math.max(0.22, Math.max(sz.y, sz.z) * 0.5);
+    // In normalized -Z-facing space, front wheels have negative Z
+    const isFront = center.z < 0;
+    return { obj, center, radius, isFront };
+  });
+
+  for (const info of wheelInfos) {
+    const spinPivot = new THREE.Group();
+    spinPivot.name = `${info.obj.name}_spin`;
+
+    if (info.isFront) {
+      const steerPivot = new THREE.Group();
+      steerPivot.name = `${info.obj.name}_steer`;
+      steerPivot.position.copy(info.center);
+      steerPivot.add(spinPivot);
+      wrapper.add(steerPivot);
+      wheelSteerPivots.push(steerPivot);
+    } else {
+      spinPivot.position.copy(info.center);
+      wrapper.add(spinPivot);
+    }
+
+    wrapper.updateMatrixWorld(true);
+    spinPivot.attach(info.obj);
+    wheelSpinPivots.push({ pivot: spinPivot, radius: info.radius });
+  }
+
+  return { wheelSpinPivots, wheelSteerPivots };
+}
+
+// Normalize a model using precise vertex bounds so longest horizontal axis lies along Z,
+// facing -Z, scaled to CAR_TARGET_LENGTH, horizontally centered, bottom resting cleanly at y = 0.
+function normalizeModelTight(
+  model: THREE.Object3D,
+  yawOffset: number,
+  autoAlignToZ: boolean
+): { wrapper: THREE.Group; size: THREE.Vector3 } {
+  const wrapper = new THREE.Group();
+  wrapper.add(model);
+
+  model.rotation.set(0, yawOffset, 0);
+  model.position.set(0, 0, 0);
+  model.scale.setScalar(1);
+  wrapper.updateMatrixWorld(true);
+
+  let box = computeTightBoxInSpace(model, wrapper);
+  let rawSize = box.getSize(new THREE.Vector3());
+
+  // Safety check: if caller asked to auto-align longest horizontal axis to Z and X is still longer
+  if (autoAlignToZ && rawSize.x > rawSize.z) {
+    model.rotation.set(0, yawOffset + Math.PI / 2, 0);
+    wrapper.updateMatrixWorld(true);
+    box = computeTightBoxInSpace(model, wrapper);
+    rawSize = box.getSize(new THREE.Vector3());
+  }
+
+  const maxHoriz = Math.max(rawSize.z, rawSize.x, 0.001);
+  const scale = CAR_TARGET_LENGTH / maxHoriz;
+  model.scale.setScalar(scale);
+  wrapper.updateMatrixWorld(true);
+
+  const scaledBox = computeTightBoxInSpace(model, wrapper);
+  const center = scaledBox.getCenter(new THREE.Vector3());
+  model.position.x -= center.x;
+  model.position.z -= center.z;
+  model.position.y -= scaledBox.min.y;
+  wrapper.updateMatrixWorld(true);
+
+  const finalBox = computeTightBoxInSpace(model, wrapper);
+  const size = finalBox.getSize(new THREE.Vector3());
+  return { wrapper, size };
+}
+
+// Load Car 2 (/models/player2.glb) — single shared texture-atlas material ("Material" / PCC_TextureAtlas.png)
+async function loadAtlasPlayerCar(
+  config: PlayerCarConfig,
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
+): Promise<NormalizedPlayerCar> {
+  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
   const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-    loader.load(
+    gltfLoader.load(
+      config.path,
+      (data) => resolve(data),
+      (evt) => {
+        if (evt.total > 0 && onProgress) onProgress(Math.min(1, evt.loaded / evt.total));
+      },
+      (err) => reject(err)
+    );
+  });
+
+  const model = gltf.scene;
+  const wheelMeshes: THREE.Mesh[] = [];
+  let bodyMat: THREE.MeshStandardMaterial | null = null;
+  let wheelMat: THREE.MeshStandardMaterial | null = null;
+
+  model.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    child.castShadow = true;
+    child.receiveShadow = true;
+
+    const normalizedName = child.name.replace(/\./g, "");
+    const isWheel =
+      normalizedName === "Cylinder001" ||
+      normalizedName === "Cylinder002" ||
+      normalizedName === "Cylinder003" ||
+      normalizedName === "Cylinder004";
+    const isBody = normalizedName === "Cylinder";
+
+    const srcMat = child.material;
+    if (isBody && srcMat instanceof THREE.MeshStandardMaterial) {
+      const cloned = srcMat.clone();
+      cloned.name = "Car2_Body_Atlas";
+      cloned.color.setHex(0xffffff);
+      cloned.metalness = 0.56;
+      cloned.roughness = 0.28;
+      cloned.envMapIntensity = 1.45;
+      cloned.needsUpdate = true;
+      child.material = cloned;
+      bodyMat = cloned;
+    } else if (isWheel && srcMat instanceof THREE.MeshStandardMaterial) {
+      if (!wheelMat) {
+        wheelMat = srcMat.clone();
+        wheelMat.name = "Car2_Wheel_Atlas";
+        wheelMat.color.setHex(0xffffff);
+        wheelMat.metalness = 0.45;
+        wheelMat.roughness = 0.42;
+        wheelMat.envMapIntensity = 1.25;
+        wheelMat.needsUpdate = true;
+      }
+      child.material = wheelMat;
+      wheelMeshes.push(child);
+    }
+  });
+
+  const { wrapper, size } = normalizeModelTight(model, config.yawOffset, true);
+  const { wheelSpinPivots, wheelSteerPivots } = wrapWheelsInCarSpace(wrapper, wheelMeshes);
+  const rig = buildPlayerCarRig(config.id, wrapper, size);
+
+  const applyBodyColor = (colorId: BodyColorId): void => {
+    if (!bodyMat) return;
+    const preset = getBodyColorPreset(colorId);
+    if (preset.isOriginal) {
+      bodyMat.color.setHex(0xffffff);
+      bodyMat.metalness = 0.56;
+      bodyMat.roughness = 0.28;
+      bodyMat.envMapIntensity = 1.45;
+    } else {
+      bodyMat.color.setHex(preset.hex);
+      bodyMat.metalness = Math.min(0.76, preset.metalness);
+      bodyMat.roughness = Math.max(0.18, preset.roughness);
+      bodyMat.envMapIntensity = preset.envMapIntensity;
+    }
+    bodyMat.needsUpdate = true;
+  };
+
+  const applyWheelColor = (colorId: WheelColorId): void => {
+    if (!wheelMat) return;
+    const preset = getWheelColorPreset(colorId);
+    if (preset.isOriginal) {
+      wheelMat.color.setHex(0xffffff);
+      wheelMat.metalness = 0.45;
+      wheelMat.roughness = 0.42;
+      wheelMat.envMapIntensity = 1.25;
+    } else {
+      wheelMat.color.setHex(preset.hex);
+      wheelMat.metalness = Math.min(0.85, preset.metalness);
+      wheelMat.roughness = Math.max(0.18, preset.roughness);
+      wheelMat.envMapIntensity = preset.envMapIntensity;
+    }
+    wheelMat.needsUpdate = true;
+  };
+
+  const spinWheels = (dist: number) => {
+    // In unrotated car-local space (-Z forward, +X right), negative rotation.x rolls top of wheel forward toward -Z.
+    for (const w of wheelSpinPivots) {
+      w.pivot.rotation.x -= dist / w.radius;
+    }
+  };
+
+  const dispose = () => {
+    rig.disposeRig();
+    bodyMat?.dispose();
+    wheelMat?.dispose();
+  };
+
+  return {
+    id: config.id,
+    root: rig.root,
+    bodyTilt: rig.bodyTilt,
+    wheelSpinPivots,
+    wheelSteerPivots,
+    headlightSpots: rig.headlightSpots,
+    nitroFlames: rig.nitroFlames,
+    revFlames: rig.revFlames,
+    size,
+    spinWheels,
+    applyBodyColor,
+    applyWheelColor,
+    dispose,
+  };
+}
+
+// Load Car 3 (/models/player3.glb) — multi-material 2015 Dodge Challenger
+// Strips embedded KHR_lights_punctual Light and Camera nodes so scene lighting/camera stay untouched.
+async function loadMultiMatPlayerCar(
+  config: PlayerCarConfig,
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
+): Promise<NormalizedPlayerCar> {
+  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    gltfLoader.load(
+      config.path,
+      (data) => resolve(data),
+      (evt) => {
+        if (evt.total > 0 && onProgress) onProgress(Math.min(1, evt.loaded / evt.total));
+      },
+      (err) => reject(err)
+    );
+  });
+
+  const model = gltf.scene;
+
+  // Strip embedded Light and Camera nodes BEFORE normalization or adding to scene
+  const nodesToRemove: THREE.Object3D[] = [];
+  model.traverse((child) => {
+    const isLightNode =
+      child instanceof THREE.Light ||
+      child.name === "Light" ||
+      child.name.toLowerCase().includes("punctual");
+    const isCameraNode =
+      child instanceof THREE.Camera ||
+      child.name === "Camera";
+    if (isLightNode || isCameraNode) {
+      nodesToRemove.push(child);
+    }
+  });
+  for (const node of nodesToRemove) {
+    node.parent?.remove(node);
+  }
+
+  // GLTFLoader strips dots via PropertyBinding.sanitizeNodeName (e.g. "Wheel.001" -> "Wheel001")
+  const WHEEL_NODE_NAMES = new Set([
+    "Wheel.001", "Wheel.002", "Wheel.003", "Wheel.004",
+    "Wheel001", "Wheel002", "Wheel003", "Wheel004",
+  ]);
+  const wheelObjects: THREE.Object3D[] = [];
+  const bodyMats: THREE.MeshStandardMaterial[] = [];
+  const wheelRimMats: THREE.MeshStandardMaterial[] = [];
+  let clonedBodyMat: THREE.MeshStandardMaterial | null = null;
+  let originalBodyColor: THREE.Color | null = null;
+  let clonedWheelRimMat: THREE.MeshStandardMaterial | null = null;
+  let originalWheelColor: THREE.Color | null = null;
+
+  const isInsideWheel = (obj: THREE.Object3D): boolean => {
+    let cur: THREE.Object3D | null = obj;
+    while (cur && cur !== model) {
+      if (WHEEL_NODE_NAMES.has(cur.name)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  // Collect exact wheel node objects (GLTFLoader creates Groups for multi-primitive meshes!)
+  model.traverse((child) => {
+    if (WHEEL_NODE_NAMES.has(child.name)) {
+      wheelObjects.push(child);
+    }
+  });
+
+  model.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    child.castShadow = true;
+    child.receiveShadow = true;
+
+    const inWheel = isInsideWheel(child);
+    const isMulti = Array.isArray(child.material);
+    const mats = isMulti ? (child.material as THREE.Material[]) : [child.material];
+    const nextMats = mats.map((m) => {
+      if (!(m instanceof THREE.MeshStandardMaterial)) return m;
+
+      // Recolor ONLY the "Body" material (shared across Plane, Hood_0.001, Cube.001)
+      if (m.name === "Body") {
+        if (!clonedBodyMat) {
+          clonedBodyMat = m.clone();
+          clonedBodyMat.name = "Car3_Body";
+          originalBodyColor = clonedBodyMat.color.clone();
+          clonedBodyMat.metalness = 0.68;
+          clonedBodyMat.roughness = 0.2;
+          clonedBodyMat.envMapIntensity = 1.55;
+          clonedBodyMat.needsUpdate = true;
+          bodyMats.push(clonedBodyMat);
+        }
+        return clonedBodyMat;
+      }
+
+      // Recolor ONLY the "Middle" material on Wheel.001–Wheel.004 (keeps Tire 0 / Tire 1 black rubber)
+      if (inWheel && m.name === "Middle") {
+        if (!clonedWheelRimMat) {
+          clonedWheelRimMat = m.clone();
+          clonedWheelRimMat.name = "Car3_Wheel_Middle";
+          originalWheelColor = clonedWheelRimMat.color.clone();
+          clonedWheelRimMat.metalness = 0.72;
+          clonedWheelRimMat.roughness = 0.26;
+          clonedWheelRimMat.envMapIntensity = 1.45;
+          clonedWheelRimMat.needsUpdate = true;
+          wheelRimMats.push(clonedWheelRimMat);
+        }
+        return clonedWheelRimMat;
+      }
+
+      // Keep all other materials' native colors untouched; tune surface sheen cleanly
+      if (m.name === "Tire 0" || m.name === "Tire 1") {
+        m.roughness = 0.9;
+        m.metalness = 0.04;
+        m.envMapIntensity = 0.4;
+      } else if (m.name === "Windows.002") {
+        m.roughness = 0.08;
+        m.metalness = 0.88;
+        m.envMapIntensity = 1.75;
+      }
+      return m;
+    });
+
+    child.material = isMulti ? nextMats : nextMats[0];
+  });
+
+  const { wrapper, size } = normalizeModelTight(model, config.yawOffset, false);
+  const { wheelSpinPivots, wheelSteerPivots } = wrapWheelsInCarSpace(wrapper, wheelObjects);
+  const rig = buildPlayerCarRig(config.id, wrapper, size);
+
+  const applyBodyColor = (colorId: BodyColorId): void => {
+    const preset = getBodyColorPreset(colorId);
+    for (const mat of bodyMats) {
+      if (preset.isOriginal && originalBodyColor) {
+        mat.color.copy(originalBodyColor);
+        mat.metalness = 0.68;
+        mat.roughness = 0.2;
+        mat.envMapIntensity = 1.55;
+      } else {
+        mat.color.setHex(preset.hex);
+        mat.metalness = preset.metalness;
+        mat.roughness = preset.roughness;
+        mat.envMapIntensity = preset.envMapIntensity;
+      }
+      mat.needsUpdate = true;
+    }
+  };
+
+  const applyWheelColor = (colorId: WheelColorId): void => {
+    const preset = getWheelColorPreset(colorId);
+    for (const mat of wheelRimMats) {
+      if (preset.isOriginal && originalWheelColor) {
+        mat.color.copy(originalWheelColor);
+        mat.metalness = 0.72;
+        mat.roughness = 0.26;
+        mat.envMapIntensity = 1.45;
+      } else {
+        mat.color.setHex(preset.hex);
+        mat.metalness = preset.metalness;
+        mat.roughness = preset.roughness;
+        mat.envMapIntensity = preset.envMapIntensity;
+      }
+      mat.needsUpdate = true;
+    }
+  };
+
+  const spinWheels = (dist: number) => {
+    // In unrotated car-local space (-Z forward, +X right), negative rotation.x rolls top of wheel forward toward -Z.
+    for (const w of wheelSpinPivots) {
+      w.pivot.rotation.x -= dist / w.radius;
+    }
+  };
+
+  const dispose = () => {
+    rig.disposeRig();
+    bodyMats.forEach((m) => m.dispose());
+    wheelRimMats.forEach((m) => m.dispose());
+  };
+
+  return {
+    id: config.id,
+    root: rig.root,
+    bodyTilt: rig.bodyTilt,
+    wheelSpinPivots,
+    wheelSteerPivots,
+    headlightSpots: rig.headlightSpots,
+    nitroFlames: rig.nitroFlames,
+    revFlames: rig.revFlames,
+    size,
+    spinWheels,
+    applyBodyColor,
+    applyWheelColor,
+    dispose,
+  };
+}
+
+export async function loadPlayerCarByConfig(
+  config: PlayerCarConfig,
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
+): Promise<NormalizedPlayerCar> {
+  if (config.loaderType === "atlas") {
+    return loadAtlasPlayerCar(config, onProgress, manager);
+  }
+  if (config.loaderType === "multimat") {
+    return loadMultiMatPlayerCar(config, onProgress, manager);
+  }
+  return loadPlayerCar(onProgress, manager);
+}
+
+export { getPlayerCarConfig };
+
+export async function loadTrafficTemplate(
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
+): Promise<TrafficTemplate> {
+  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    gltfLoader.load(
       "/models/traffic.glb",
       (data) => resolve(data),
       (evt) => {
@@ -381,6 +1289,96 @@ export async function loadTrafficTemplate(
 
   const { wrapper, scale, size } = normalizeModelToRoad(model, CAR_TARGET_LENGTH);
 
+  // Split built-in "ambar" mesh (Plane-Mesh_3) into left (normX < 0) and right (normX >= 0)
+  // turn signal material groups in the normalized -Z-facing coordinate space.
+  // Zero floating placeholder meshes!
+  wrapper.updateMatrixWorld(true);
+  const invWrapperWorld = wrapper.matrixWorld.clone().invert();
+  const tmpCentroid = new THREE.Vector3();
+  const tmpV = new THREE.Vector3();
+  let splitAmbarCount = 0;
+
+  wrapper.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    const mat = child.material;
+    if (!(mat instanceof THREE.MeshStandardMaterial) || mat.name !== "ambar") return;
+
+    const geo = child.geometry.clone();
+    const pos = geo.getAttribute("position");
+    const idx = geo.index;
+    if (!pos || !idx) {
+      console.warn(`[RacingGoo] "ambar" mesh (${child.name}) has no indexed geometry for L/R split.`);
+      return;
+    }
+
+    const toWrapper = invWrapperWorld.clone().multiply(child.matrixWorld);
+    const leftIndices: number[] = [];
+    const rightIndices: number[] = [];
+
+    for (let i = 0; i < idx.count; i += 3) {
+      const a = idx.getX(i);
+      const b = idx.getX(i + 1);
+      const c = idx.getX(i + 2);
+      tmpCentroid.set(0, 0, 0);
+      tmpV.fromBufferAttribute(pos, a).applyMatrix4(toWrapper);
+      tmpCentroid.add(tmpV);
+      tmpV.fromBufferAttribute(pos, b).applyMatrix4(toWrapper);
+      tmpCentroid.add(tmpV);
+      tmpV.fromBufferAttribute(pos, c).applyMatrix4(toWrapper);
+      tmpCentroid.add(tmpV);
+      tmpCentroid.multiplyScalar(1 / 3);
+
+      // In normalized -Z-facing space, -X is driver's LEFT and +X is driver's RIGHT
+      if (tmpCentroid.x < 0) {
+        leftIndices.push(a, b, c);
+      } else {
+        rightIndices.push(a, b, c);
+      }
+    }
+
+    if (leftIndices.length > 0 && rightIndices.length > 0) {
+      const combined = new (idx.count > 65535 ? Uint32Array : Uint16Array)(
+        leftIndices.length + rightIndices.length
+      );
+      combined.set(leftIndices, 0);
+      combined.set(rightIndices, leftIndices.length);
+      geo.setIndex(new THREE.BufferAttribute(combined, 1));
+      geo.clearGroups();
+      geo.addGroup(0, leftIndices.length, 0);
+      geo.addGroup(leftIndices.length, rightIndices.length, 1);
+      child.geometry = geo;
+
+      const leftTemplateMat = mat.clone();
+      leftTemplateMat.name = "ambar_left";
+      leftTemplateMat.color.setHex(0x8a4600);
+      leftTemplateMat.emissive.setHex(0xff8c00);
+      leftTemplateMat.emissiveIntensity = 0;
+      leftTemplateMat.roughness = 0.28;
+      leftTemplateMat.metalness = 0.1;
+
+      const rightTemplateMat = mat.clone();
+      rightTemplateMat.name = "ambar_right";
+      rightTemplateMat.color.setHex(0x8a4600);
+      rightTemplateMat.emissive.setHex(0xff8c00);
+      rightTemplateMat.emissiveIntensity = 0;
+      rightTemplateMat.roughness = 0.28;
+      rightTemplateMat.metalness = 0.1;
+
+      child.material = [leftTemplateMat, rightTemplateMat];
+      child.userData.isAmbarBlinker = true;
+      splitAmbarCount += 1;
+    } else {
+      console.warn(
+        `[RacingGoo] "ambar" mesh (${child.name}) could not be cleanly split into left/right signals ` +
+          `(left=${leftIndices.length}, right=${rightIndices.length}).`
+      );
+    }
+  });
+
+  if (splitAmbarCount === 0) {
+    console.warn('[RacingGoo] No "ambar" turn-signal mesh was split in /models/traffic.glb.');
+  }
+
   const wheelNames: string[] = [];
   const wheelRadii: Record<string, number> = {};
   for (const wo of wheelObjects) {
@@ -410,7 +1408,10 @@ export function createTrafficCarInstance(template: TrafficTemplate): NormalizedT
   const wheelSpinPivots: { pivot: THREE.Group; radius: number }[] = [];
 
   // Clone materials named "chasis" and "chasis_NONE" so every spawned traffic car gets its own vibrant color!
+  // Also clone "ambar_left" and "ambar_right" per instance so each car blinks independently!
   const clonedMatCache = new Map<string, THREE.MeshStandardMaterial>();
+  let blinkerLeftMat: THREE.MeshStandardMaterial | null = null;
+  let blinkerRightMat: THREE.MeshStandardMaterial | null = null;
   const initialColor = TRAFFIC_COLORS[Math.floor(Math.random() * TRAFFIC_COLORS.length)];
 
   clone.traverse((child) => {
@@ -422,6 +1423,21 @@ export function createTrafficCarInstance(template: TrafficTemplate): NormalizedT
     }
 
     if (child instanceof THREE.Mesh) {
+      if (child.userData.isAmbarBlinker && Array.isArray(child.material) && child.material.length >= 2) {
+        const lMat = child.material[0];
+        const rMat = child.material[1];
+        if (lMat instanceof THREE.MeshStandardMaterial && rMat instanceof THREE.MeshStandardMaterial) {
+          blinkerLeftMat = lMat.clone();
+          blinkerLeftMat.emissive.setHex(0xff8c00);
+          blinkerLeftMat.emissiveIntensity = 0;
+          blinkerRightMat = rMat.clone();
+          blinkerRightMat.emissive.setHex(0xff8c00);
+          blinkerRightMat.emissiveIntensity = 0;
+          child.material = [blinkerLeftMat, blinkerRightMat];
+        }
+        return;
+      }
+
       const m = child.material;
       if (m instanceof THREE.MeshStandardMaterial) {
         if (m.name === "chasis" || m.name === "chasis_NONE") {
@@ -465,6 +1481,8 @@ export function createTrafficCarInstance(template: TrafficTemplate): NormalizedT
     root,
     wheelSpinPivots,
     chassisMaterials,
+    blinkerLeftMat,
+    blinkerRightMat,
     size: template.size,
   };
 }
