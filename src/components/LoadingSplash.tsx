@@ -211,7 +211,7 @@ export default function LoadingSplash({
               <span className="text-cyan-300/70 mx-1">&bull;</span>{" "}
               <span className="font-bold text-[#7dd3fc]">NITRO</span> uchun{" "}
               <span className="font-[family-name:var(--font-mono)] font-bold text-white">
-                SPACE
+                SHIFT
               </span>{" "}
               ni bosing!
             </p>

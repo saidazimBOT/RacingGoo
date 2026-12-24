@@ -1,5 +1,16 @@
 export type WeatherMode = "sunny" | "rainy" | "snowy";
 
+export type GraphicsPreset = "low" | "medium" | "high";
+
+export interface GraphicsSettings {
+  preset: GraphicsPreset;
+  bloomAndRays: boolean;
+  shadows: boolean;
+  tireEffects: boolean;
+  colorGrading: boolean;
+  showFps: boolean;
+}
+
 export type GamePhase = "menu" | "playing" | "paused" | "crashing" | "gameover";
 
 export type BodyColorId =
@@ -68,6 +79,7 @@ export interface HudSnapshot {
   loadingProgress: number; // 0..1
   modelsReady: boolean;
   loadError: string | null;
+  fps: number;
 }
 
 export interface NearMissPopup {

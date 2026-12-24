@@ -303,26 +303,28 @@ export class RacingAudio {
     }
 
     const spec = EXHAUST_UPGRADES[this.exhaustLevel];
-    const baseFreq = 56 + speedRatio * 155 + (isNitro ? 46 : 0);
+    const clampedRatio = Math.max(0, Math.min(1, speedRatio));
+    const isIdling = clampedRatio < 0.02 && !isNitro;
+    const baseFreq = (isIdling ? 46 : 56 + clampedRatio * 155) + (isNitro ? 46 : 0);
     const harmRatio = this.exhaustLevel >= 3 ? 1.505 : 1.5;
 
-    this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.055);
-    this.engineHarmOsc.frequency.setTargetAtTime(baseFreq * harmRatio, now, 0.055);
-    this.engineSubOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.055);
+    this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.08);
+    this.engineHarmOsc.frequency.setTargetAtTime(baseFreq * harmRatio, now, 0.08);
+    this.engineSubOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.08);
 
-    const cutoff = 280 + speedRatio * 780 + spec.filterBoostHz + (isNitro ? 620 : 0);
-    this.engineFilter.frequency.setTargetAtTime(cutoff, now, 0.07);
+    const cutoff = (isIdling ? 190 : 280 + clampedRatio * 780) + spec.filterBoostHz * (isIdling ? 0.35 : 1) + (isNitro ? 620 : 0);
+    this.engineFilter.frequency.setTargetAtTime(cutoff, now, 0.09);
     this.engineFilter.Q.setTargetAtTime(1.8 + this.exhaustLevel * 0.65, now, 0.08);
 
-    const targetVol = (isNitro ? 0.052 : 0.028 + speedRatio * 0.017) * spec.volumeMultiplier;
-    this.engineGain.gain.setTargetAtTime(Math.min(0.14, targetVol), now, 0.07);
+    const targetVol = (isNitro ? 0.052 : isIdling ? 0.014 : 0.024 + clampedRatio * 0.02) * spec.volumeMultiplier;
+    this.engineGain.gain.setTargetAtTime(Math.min(0.14, targetVol), now, 0.09);
 
     // Subtle sharp turbo spool / nitro whine at higher exhaust levels or nitro
-    const turboFreq = 520 + speedRatio * 980 + (isNitro ? 540 : 0);
+    const turboFreq = 520 + clampedRatio * 980 + (isNitro ? 540 : 0);
     this.turboOsc.frequency.setTargetAtTime(turboFreq, now, 0.06);
     const turboVol = isNitro
       ? 0.16 + spec.turboWhineMix * 0.45
-      : spec.turboWhineMix * speedRatio * 0.35;
+      : spec.turboWhineMix * clampedRatio * 0.35;
     this.turboGain.gain.setTargetAtTime(turboVol, now, 0.07);
   }
 

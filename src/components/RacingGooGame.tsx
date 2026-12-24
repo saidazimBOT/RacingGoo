@@ -12,6 +12,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Settings,
   Snowflake,
   Sun,
   Trophy,
@@ -23,27 +24,32 @@ import {
 import {
   DEFAULT_PLAYER_CAR_ID,
   detectMobileMode,
+  getDefaultGraphicsSettings,
   getPlayerCarConfig,
+  loadGraphicsSettings,
   PLAYER_CARS,
 } from "@/game/constants";
 import { RacingGameEngine } from "@/game/RacingGameEngine";
 import { DEFAULT_TUNING, loadTuning } from "@/game/tuning";
 import {
   CarTuningConfig,
+  GraphicsSettings,
   HudSnapshot,
   InputState,
   NearMissPopup,
   PlayerCarId,
   WeatherMode,
 } from "@/game/types";
+import InstallPromptButton from "./InstallPromptButton";
 import LoadingSplash from "./LoadingSplash";
+import SettingsModal from "./SettingsModal";
 import TuningPanel from "./TuningPanel";
 
 const INITIAL_HUD: HudSnapshot = {
   phase: "menu",
   weather: "sunny",
   selectedCarId: DEFAULT_PLAYER_CAR_ID,
-  speedKmh: 72,
+  speedKmh: 0,
   score: 0,
   bestScore: 0,
   distanceM: 0,
@@ -58,6 +64,7 @@ const INITIAL_HUD: HudSnapshot = {
   loadingProgress: 0,
   modelsReady: false,
   loadError: null,
+  fps: 60,
 };
 
 const WEATHER_OPTIONS: {
@@ -102,6 +109,10 @@ export default function RacingGooGame() {
   const [isMobile, setIsMobile] = useState(false);
   const [isPortrait, setIsPortrait] = useState(false);
   const [tuningOpen, setTuningOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [graphicsSettings, setGraphicsSettings] = useState<GraphicsSettings>(() =>
+    getDefaultGraphicsSettings(false)
+  );
   const [tuning, setTuning] = useState<CarTuningConfig>(DEFAULT_TUNING);
   const [splashComplete, setSplashComplete] = useState(false);
 
@@ -121,9 +132,27 @@ export default function RacingGooGame() {
     setSplashComplete(true);
   }, []);
 
-  // Sync persisted tuning settings on mount
+  // Sync persisted tuning & graphics settings on mount
   useEffect(() => {
     setTuning(loadTuning());
+    setGraphicsSettings(loadGraphicsSettings(detectMobileMode()));
+  }, []);
+
+  // Register lightweight PWA service worker safely (HTTPS or localhost only, safe in Blobex iframe)
+  useEffect(() => {
+    if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+    try {
+      const host = window.location.hostname;
+      const isLocal = host === "localhost" || host === "127.0.0.1" || host === "::1";
+      const isHttps = window.location.protocol === "https:";
+      if (!isHttps && !isLocal) return;
+
+      navigator.serviceWorker.register("/sw.js").catch(() => {
+        // Silently ignore if blocked by iframe sandbox / privacy mode
+      });
+    } catch {
+      // Silently ignore inside restricted iframe environments
+    }
   }, []);
 
   // Instant automatic Mobile Mode + orientation detection (re-checks on resize & orientationchange)
@@ -215,8 +244,10 @@ export default function RacingGooGame() {
           return "up";
         case "ArrowDown":
         case "KeyS":
-          return "down";
         case "Space":
+          return "down";
+        case "ShiftLeft":
+        case "ShiftRight":
           return "nitro";
         default:
           return null;
@@ -228,6 +259,10 @@ export default function RacingGooGame() {
       if (!engine) return;
 
       if (e.code === "Escape" || e.code === "KeyP") {
+        if (settingsOpen && e.code === "Escape") {
+          setSettingsOpen(false);
+          return;
+        }
         if (hud.phase === "menu" && tuningOpen && e.code === "Escape") {
           setTuningOpen(false);
           engine.setTuningMode(false);
@@ -237,6 +272,8 @@ export default function RacingGooGame() {
         else if (hud.phase === "paused") engine.resumeGame();
         return;
       }
+
+      if (settingsOpen) return;
 
       if (e.code === "KeyH" && !e.repeat) {
         if (splashComplete && (hud.phase === "playing" || hud.phase === "menu")) {
@@ -297,7 +334,7 @@ export default function RacingGooGame() {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [hud.phase, hud.modelsReady, tuningOpen, splashComplete, clearTouchStates]);
+  }, [hud.phase, hud.modelsReady, tuningOpen, settingsOpen, splashComplete, clearTouchStates]);
 
   const handleAutoGasToggle = useCallback(() => {
     engineRef.current?.setAutoGas(!hud.autoGas);
@@ -392,10 +429,27 @@ export default function RacingGooGame() {
     engineRef.current?.startGame();
   }, []);
 
-  const handleToggleTuning = useCallback((open: boolean) => {
-    setTuningOpen(open);
-    engineRef.current?.setTuningMode(open);
+  const handleGraphicsChange = useCallback((next: GraphicsSettings) => {
+    setGraphicsSettings(next);
+    engineRef.current?.applyGraphicsSettings(next);
   }, []);
+
+  const handleToggleTuning = useCallback(
+    (open: boolean) => {
+      setTuningOpen(open);
+      if (open) {
+        setSettingsOpen(false);
+        clearTouchStates();
+      }
+      engineRef.current?.setTuningMode(open);
+    },
+    [clearTouchStates]
+  );
+
+  const handleOpenSettings = useCallback(() => {
+    clearTouchStates();
+    setSettingsOpen(true);
+  }, [clearTouchStates]);
 
   const handleTuningChange = useCallback((next: CarTuningConfig) => {
     setTuning(next);
@@ -668,8 +722,15 @@ export default function RacingGooGame() {
                   </span>
                   <span className="text-white/30">•</span>
                   <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-[#00a2ff]/30 text-[#7dd3fc] font-[family-name:var(--font-mono)]">
+                    <kbd className="px-1.5 py-0.5 rounded bg-white/15 text-white font-[family-name:var(--font-mono)]">
                       SPACE
+                    </kbd>{" "}
+                    Brake
+                  </span>
+                  <span className="text-white/30">•</span>
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-[#00a2ff]/30 text-[#7dd3fc] font-[family-name:var(--font-mono)]">
+                      SHIFT
                     </kbd>{" "}
                     Nitro
                   </span>
@@ -748,16 +809,54 @@ export default function RacingGooGame() {
         />
       )}
 
+      {/* Top-Left Corner on Start Screen: Sozlamalar + Smart PWA Install Button */}
+      {hud.phase === "menu" && splashComplete && !tuningOpen && (
+        <div
+          className="fixed z-30 flex flex-col items-start gap-2"
+          style={{
+            top: "max(14px, env(safe-area-inset-top))",
+            left: "max(14px, env(safe-area-inset-left))",
+          }}
+        >
+          <button
+            type="button"
+            onClick={handleOpenSettings}
+            aria-label="Sozlamalar"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black/45 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 hover:border-amber-300/60 transition cursor-pointer shadow-lg"
+          >
+            <Settings className="w-4 h-4 text-amber-300" />
+            <span className="hidden sm:inline text-[11px] font-black italic uppercase tracking-wider">
+              Sozlamalar
+            </span>
+          </button>
+          <InstallPromptButton variant="compact" />
+        </div>
+      )}
+
       {/* Top-Right Mute Button on Start Screen */}
       {hud.phase === "menu" && splashComplete && (
         <button
           type="button"
           onClick={handleMuteToggle}
           aria-label={muted ? "Unmute sound" : "Mute sound"}
-          className="absolute top-4 right-4 z-30 p-2.5 rounded-xl bg-black/45 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 transition cursor-pointer"
+          className="fixed z-30 p-2.5 rounded-xl bg-black/45 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 transition cursor-pointer"
+          style={{
+            top: "max(14px, env(safe-area-inset-top))",
+            right: "max(14px, env(safe-area-inset-right))",
+          }}
         >
           {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
         </button>
+      )}
+
+      {/* Optional Translucent FPS Counter Badge during Playing */}
+      {hud.phase === "playing" && graphicsSettings.showFps && (
+        <div
+          className="pointer-events-none fixed left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full bg-black/45 backdrop-blur-sm border border-white/15 text-[10px] font-[family-name:var(--font-mono)] font-bold text-emerald-300 tabular-nums"
+          style={{ top: "max(10px, env(safe-area-inset-top))" }}
+        >
+          {hud.fps} FPS
+        </div>
       )}
 
       {/* ===================== IN-GAME HUD ===================== */}
@@ -1207,6 +1306,14 @@ export default function RacingGooGame() {
               </button>
               <button
                 type="button"
+                onClick={handleOpenSettings}
+                className="w-full py-2.5 rounded-xl bg-amber-400/15 text-amber-200 font-bold tracking-wider uppercase flex items-center justify-center gap-2 border border-amber-300/35 hover:bg-amber-400/25 transition cursor-pointer"
+              >
+                <Settings className="w-4 h-4" />
+                Sozlamalar
+              </button>
+              <button
+                type="button"
                 onClick={handlePlay}
                 className="w-full py-3 rounded-xl bg-white/10 text-white font-bold tracking-wider uppercase flex items-center justify-center gap-2 border border-white/15 hover:bg-white/20 transition cursor-pointer"
               >
@@ -1224,6 +1331,17 @@ export default function RacingGooGame() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Live Graphics Settings ("Sozlamalar") Modal */}
+      {settingsOpen && (
+        <SettingsModal
+          settings={graphicsSettings}
+          autoGas={hud.autoGas}
+          onChange={handleGraphicsChange}
+          onToggleAutoGas={handleAutoGasToggle}
+          onClose={() => setSettingsOpen(false)}
+        />
       )}
 
       {/* ===================== GAME OVER OVERLAY ===================== */}

@@ -1,4 +1,4 @@
-import { PlayerCarConfig, PlayerCarId, WeatherMode } from "./types";
+import { GraphicsPreset, GraphicsSettings, PlayerCarConfig, PlayerCarId, WeatherMode } from "./types";
 
 export const LANE_WIDTH = 3.6;
 export const NUM_LANES = 4;
@@ -20,11 +20,17 @@ export const RECYCLE_BEHIND_Z = 65;
 export const CAR_TARGET_LENGTH = 4.5;
 
 // Speed & physics (units: world meters per second)
-export const MIN_SPEED_MPS = 14; // ~50 km/h cruising floor during gameplay
-export const CRUISE_SPEED_MPS = 28; // ~100 km/h
+export const MIN_SPEED_MPS = 0; // true manual throttle: car stops completely at 0 km/h
+export const CRUISE_SPEED_MPS = 28; // ~100 km/h reference speed
 export const MAX_SPEED_MPS = 68; // ~245 km/h
 export const NITRO_MAX_SPEED_MPS = 92; // ~331 km/h
 export const SPEED_TO_KMH = 3.6;
+
+// Manual throttle & braking physics (m/s²)
+export const THROTTLE_ACCEL_MPS2 = 28;
+export const COAST_DRAG_MPS2 = 12.5; // natural rolling/aero drag when off throttle
+export const COAST_DRAG_LINEAR = 0.28; // stronger aero drag at high speed
+export const BRAKE_DECEL_MPS2 = 46; // strong braking down to 0 km/h
 
 export const NITRO_DRAIN_PER_SEC = 34;
 export const NITRO_REFILL_PER_SEC = 10;
@@ -56,6 +62,7 @@ export interface WeatherConfig {
   skyMid: number;
   skyBottom: number;
   fogColor: number;
+  fogDensity: number;
   fogNear: number;
   fogFar: number;
   ambientColor: number;
@@ -70,9 +77,11 @@ export interface WeatherConfig {
   roadMetalness: number;
   roadEnvIntensity: number;
   roadColorTint: number;
+  roadSnowFrostOpacity: number;
   sidewalkSnowOpacity: number;
   roofSnowOpacity: number;
   headlightsOn: boolean;
+  headlightSpotIntensity: number;
   streetLightIntensity: number;
   windowGlowMultiplier: number;
   rainVisible: boolean;
@@ -82,98 +91,189 @@ export interface WeatherConfig {
 }
 
 export const WEATHER_CONFIGS: Record<WeatherMode, WeatherConfig> = {
+  // Default: GTA 6 Vice City Golden-Hour Sunset!
   sunny: {
-    skyTop: 0x1d6fe2,
-    skyMid: 0x62a8f5,
-    skyBottom: 0xdbeeff,
-    fogColor: 0xc2def7,
-    fogNear: 110,
-    fogFar: 420,
-    ambientColor: 0xffffff,
-    ambientIntensity: 0.45,
-    hemiSky: 0x9cd1ff,
-    hemiGround: 0x5c5346,
-    hemiIntensity: 0.7,
-    sunColor: 0xfff4d6,
-    sunIntensity: 2.3,
-    sunPos: [55, 85, 45],
-    roadRoughness: 0.76,
-    roadMetalness: 0.08,
-    roadEnvIntensity: 0.6,
-    roadColorTint: 0xffffff,
-    sidewalkSnowOpacity: 0,
-    roofSnowOpacity: 0,
-    headlightsOn: false,
-    streetLightIntensity: 0.15,
-    windowGlowMultiplier: 0.25,
-    rainVisible: false,
-    snowVisible: false,
-    envBrightness: 1.0,
-    toneMappingExposure: 1.12,
-  },
-  rainy: {
-    skyTop: 0x0f172a,
-    skyMid: 0x263449,
-    skyBottom: 0x475569,
-    fogColor: 0x334155,
-    fogNear: 55,
-    fogFar: 260,
-    ambientColor: 0x8ea4c2,
-    ambientIntensity: 0.52,
-    hemiSky: 0x526582,
-    hemiGround: 0x1e2530,
-    hemiIntensity: 0.55,
-    sunColor: 0xbdd4f2,
-    sunIntensity: 0.9,
-    sunPos: [-35, 65, 25],
-    roadRoughness: 0.16,
-    roadMetalness: 0.48,
-    roadEnvIntensity: 1.9,
-    roadColorTint: 0x9aa6b5,
+    skyTop: 0x132b4f, // Deep twilight teal-blue zenith
+    skyMid: 0xe66f7d, // Warm coral / sunset pink
+    skyBottom: 0xffa652, // Glowing amber-gold horizon
+    fogColor: 0xd98762,
+    fogDensity: 0.0029,
+    fogNear: 120,
+    fogFar: 440,
+    ambientColor: 0xa67f9e,
+    ambientIntensity: 0.44,
+    hemiSky: 0xffb388,
+    hemiGround: 0x3b2c40,
+    hemiIntensity: 0.78,
+    sunColor: 0xffc670,
+    sunIntensity: 2.85,
+    sunPos: [56, 30, -145],
+    roadRoughness: 0.56,
+    roadMetalness: 0.16,
+    roadEnvIntensity: 1.05,
+    roadColorTint: 0xeed9cc,
+    roadSnowFrostOpacity: 0,
     sidewalkSnowOpacity: 0,
     roofSnowOpacity: 0,
     headlightsOn: true,
-    streetLightIntensity: 1.8,
-    windowGlowMultiplier: 1.25,
+    headlightSpotIntensity: 24,
+    streetLightIntensity: 0.92,
+    windowGlowMultiplier: 0.72,
+    rainVisible: false,
+    snowVisible: false,
+    envBrightness: 1.05,
+    toneMappingExposure: 1.14,
+  },
+  rainy: {
+    skyTop: 0x0b1021,
+    skyMid: 0x1f2b42,
+    skyBottom: 0x3d4d66,
+    fogColor: 0x263246,
+    fogDensity: 0.0052,
+    fogNear: 55,
+    fogFar: 260,
+    ambientColor: 0x7c93b5,
+    ambientIntensity: 0.48,
+    hemiSky: 0x4b5f80,
+    hemiGround: 0x18202c,
+    hemiIntensity: 0.58,
+    sunColor: 0xa9c8f0,
+    sunIntensity: 0.95,
+    sunPos: [-35, 65, -80],
+    roadRoughness: 0.1,
+    roadMetalness: 0.62,
+    roadEnvIntensity: 2.35,
+    roadColorTint: 0x8d9aae,
+    roadSnowFrostOpacity: 0,
+    sidewalkSnowOpacity: 0,
+    roofSnowOpacity: 0,
+    headlightsOn: true,
+    headlightSpotIntensity: 68,
+    streetLightIntensity: 1.95,
+    windowGlowMultiplier: 1.45,
     rainVisible: true,
     snowVisible: false,
-    envBrightness: 0.58,
-    toneMappingExposure: 1.08,
+    envBrightness: 0.72,
+    toneMappingExposure: 1.09,
   },
   snowy: {
-    skyTop: 0x6b829d,
-    skyMid: 0xaabcc9,
-    skyBottom: 0xe7eff6,
-    fogColor: 0xdbe6f0,
+    skyTop: 0x62739c,
+    skyMid: 0x9ea8cc,
+    skyBottom: 0xdce2f2,
+    fogColor: 0xcbd4e8,
+    fogDensity: 0.0046,
     fogNear: 60,
     fogFar: 270,
-    ambientColor: 0xe2edf8,
-    ambientIntensity: 0.65,
-    hemiSky: 0xdde9f5,
-    hemiGround: 0x8a97a6,
+    ambientColor: 0xd8dff2,
+    ambientIntensity: 0.62,
+    hemiSky: 0xd5ddf2,
+    hemiGround: 0x7b869e,
     hemiIntensity: 0.85,
-    sunColor: 0xf4f9ff,
-    sunIntensity: 1.3,
-    sunPos: [40, 70, 35],
-    roadRoughness: 0.48,
-    roadMetalness: 0.2,
-    roadEnvIntensity: 1.1,
-    roadColorTint: 0xc8d2dc,
+    sunColor: 0xf4f2ff,
+    sunIntensity: 1.38,
+    sunPos: [42, 62, -95],
+    roadRoughness: 0.42,
+    roadMetalness: 0.24,
+    roadEnvIntensity: 1.25,
+    roadColorTint: 0xc5cedf,
+    roadSnowFrostOpacity: 0.78,
     sidewalkSnowOpacity: 1,
     roofSnowOpacity: 1,
     headlightsOn: true,
-    streetLightIntensity: 0.95,
-    windowGlowMultiplier: 0.9,
+    headlightSpotIntensity: 36,
+    streetLightIntensity: 1.1,
+    windowGlowMultiplier: 1.05,
     rainVisible: false,
     snowVisible: true,
-    envBrightness: 0.92,
-    toneMappingExposure: 1.06,
+    envBrightness: 0.94,
+    toneMappingExposure: 1.07,
   },
 };
 
 export const BEST_SCORE_KEY = "racinggoo_best_score_v1";
 export const SELECTED_CAR_KEY = "racinggoo_selected_car_v1";
-export const AUTO_GAS_KEY = "racinggoo_auto_gas_v1";
+export const AUTO_GAS_KEY = "racinggoo_auto_gas_v2";
+export const GRAPHICS_SETTINGS_KEY = "racinggoo_graphics_v1";
+
+export const GRAPHICS_PRESET_CONFIGS: Record<
+  GraphicsPreset,
+  Omit<GraphicsSettings, "showFps">
+> = {
+  low: {
+    preset: "low",
+    bloomAndRays: false,
+    shadows: false,
+    tireEffects: false,
+    colorGrading: false,
+  },
+  medium: {
+    preset: "medium",
+    bloomAndRays: true,
+    shadows: true,
+    tireEffects: true,
+    colorGrading: true,
+  },
+  high: {
+    preset: "high",
+    bloomAndRays: true,
+    shadows: true,
+    tireEffects: true,
+    colorGrading: true,
+  },
+};
+
+export function getDefaultGraphicsSettings(isMobile: boolean): GraphicsSettings {
+  const preset: GraphicsPreset = isMobile ? "medium" : "high";
+  return {
+    ...GRAPHICS_PRESET_CONFIGS[preset],
+    showFps: false,
+  };
+}
+
+export function loadGraphicsSettings(isMobile: boolean): GraphicsSettings {
+  const fallback = getDefaultGraphicsSettings(isMobile);
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = window.localStorage.getItem(GRAPHICS_SETTINGS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<GraphicsSettings>;
+    const preset: GraphicsPreset =
+      parsed.preset === "low" || parsed.preset === "medium" || parsed.preset === "high"
+        ? parsed.preset
+        : fallback.preset;
+    return {
+      preset,
+      bloomAndRays:
+        typeof parsed.bloomAndRays === "boolean"
+          ? parsed.bloomAndRays
+          : GRAPHICS_PRESET_CONFIGS[preset].bloomAndRays,
+      shadows:
+        typeof parsed.shadows === "boolean"
+          ? parsed.shadows
+          : GRAPHICS_PRESET_CONFIGS[preset].shadows,
+      tireEffects:
+        typeof parsed.tireEffects === "boolean"
+          ? parsed.tireEffects
+          : GRAPHICS_PRESET_CONFIGS[preset].tireEffects,
+      colorGrading:
+        typeof parsed.colorGrading === "boolean"
+          ? parsed.colorGrading
+          : GRAPHICS_PRESET_CONFIGS[preset].colorGrading,
+      showFps: typeof parsed.showFps === "boolean" ? parsed.showFps : false,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveGraphicsSettings(settings: GraphicsSettings): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(GRAPHICS_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore storage errors in restricted iframes
+  }
+}
 
 /**
  * Reliable mobile/touch mode detector shared by React UI and the 3D engine.

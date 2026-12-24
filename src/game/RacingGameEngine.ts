@@ -1,6 +1,17 @@
 import * as THREE from "three";
 import { RacingAudio } from "./audio";
 import {
+  bakeSkyEnvironmentPMREM,
+  buildPalmTree,
+  createPalmTreeGeometryCache,
+  createPalmTreeMaterials,
+  createPostProcessingRig,
+  createProceduralSkySystem,
+  getWeatherSunDirection,
+  PostProcessingRig,
+  SkySystem,
+} from "./atmosphere";
+import {
   assignRandomTrafficColor,
   createTrafficCarInstance,
   loadPlayerCarByConfig,
@@ -17,10 +28,13 @@ import {
   BENCH_SPACING_MAX,
   BENCH_SPACING_MIN,
   BEST_SCORE_KEY,
-  CRUISE_SPEED_MPS,
+  BRAKE_DECEL_MPS2,
+  COAST_DRAG_LINEAR,
+  COAST_DRAG_MPS2,
   DEFAULT_PLAYER_CAR_ID,
   detectMobileMode,
   LANE_CENTERS,
+  loadGraphicsSettings,
   MIN_SPEED_MPS,
   NITRO_DRAIN_PER_SEC,
   NITRO_NEAR_MISS_BONUS,
@@ -37,12 +51,14 @@ import {
   PLAYER_CARS,
   PLAYER_MAX_X,
   RECYCLE_BEHIND_Z,
+  saveGraphicsSettings,
   SEGMENT_COUNT,
   SEGMENT_LENGTH,
   SELECTED_CAR_KEY,
   SIDEWALK_TOP_Y,
   SIDEWALK_WIDTH,
   SPEED_TO_KMH,
+  THROTTLE_ACCEL_MPS2,
   TOTAL_ASPHALT_WIDTH,
   TRAFFIC_DESPAWN_Z,
   TRAFFIC_MAX_SPEED,
@@ -62,12 +78,12 @@ import {
 import {
   BuildingFacadeSet,
   createBuildingFacades,
-  createEnvironmentTexture,
   createRoadTextures,
-  createSidewalkTexture,
-  createSkyGradientTexture,
+  createSidewalkTextures,
+  createSkylineFacadeTexture,
   createSoftGlowTexture,
   RoadTextures,
+  SidewalkTextures,
 } from "./textures";
 import {
   DEFAULT_TUNING,
@@ -79,6 +95,7 @@ import {
   BlinkerMode,
   CarTuningConfig,
   GamePhase,
+  GraphicsSettings,
   HudSnapshot,
   InputState,
   NearMissPopup,
@@ -144,6 +161,21 @@ interface CrashSmokeParticle {
   maxLife: number;
 }
 
+interface TireSprayParticle {
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+}
+
+interface PalmTreeActor {
+  group: THREE.Group;
+  phase: number;
+  baseYaw: number;
+  isExtra: boolean;
+}
+
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
   onNearMiss: (popup: NearMissPopup) => void;
@@ -157,19 +189,25 @@ export class RacingGameEngine {
   private camera: THREE.PerspectiveCamera;
   private audio = new RacingAudio();
 
-  // Lighting & Atmosphere
+  // Lighting, GTA 6 Atmosphere & Post-Processing
   private ambientLight!: THREE.AmbientLight;
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
-  private skyMesh!: THREE.Mesh;
-  private skyMat!: THREE.MeshBasicMaterial;
-  private fog!: THREE.Fog;
-  private envTextures = new Map<WeatherMode, THREE.Texture>();
-  private skyTextures = new Map<WeatherMode, THREE.CanvasTexture>();
+  private skySystem!: SkySystem;
+  private postRig: PostProcessingRig | null = null;
+  private fog!: THREE.FogExp2;
+  private currentEnvRT: THREE.WebGLRenderTarget | null = null;
+  private envWeatherKey: WeatherMode | null = null;
+  private graphics: GraphicsSettings;
+  private lightningCooldown = 6.0;
+  private lightningIntensity = 0;
 
   // Shared World Materials & Textures
   private roadTextures!: RoadTextures;
+  private sidewalkTextures!: SidewalkTextures;
   private roadMat!: THREE.MeshStandardMaterial;
+  private roadFrostMat!: THREE.MeshBasicMaterial;
+  private roadStudMat!: THREE.MeshStandardMaterial;
   private sidewalkSnowMats: THREE.MeshStandardMaterial[] = [];
   private roofSnowMats: THREE.MeshStandardMaterial[] = [];
   private buildingMats: THREE.MeshStandardMaterial[] = [];
@@ -177,6 +215,12 @@ export class RacingGameEngine {
   private streetLampGlowMat!: THREE.SpriteMaterial;
   private streetLampLightMat!: THREE.MeshBasicMaterial;
   private facadeSets: BuildingFacadeSet[] = [];
+  private palmGeos: ReturnType<typeof createPalmTreeGeometryCache> | null = null;
+  private palmMats: ReturnType<typeof createPalmTreeMaterials> | null = null;
+  private palmActors: PalmTreeActor[] = [];
+  private skylineGroup: THREE.Group | null = null;
+  private skylineMat: THREE.MeshStandardMaterial | null = null;
+  private skylineTexSet: ReturnType<typeof createSkylineFacadeTexture> | null = null;
 
   // Pooled Environment
   private worldSegments: RoadSegment[] = [];
@@ -190,6 +234,15 @@ export class RacingGameEngine {
   private snowPoints!: THREE.Points;
   private snowPositions!: Float32Array;
   private snowDrift!: Float32Array;
+
+  // Tire Spray / Dust / Snow Kick-Up Particle Pool
+  private tireSprayPoints!: THREE.Points;
+  private tireSprayMat!: THREE.PointsMaterial;
+  private tireSprayPositions!: Float32Array;
+  private tireSprayData: TireSprayParticle[] = [];
+  private tireSprayCursor = 0;
+  private tireSprayEmitAcc = 0;
+  private tireSprayTex!: THREE.CanvasTexture;
 
   // Crash Sparks & Smoke Particle Systems (lightweight pools, zero floating box meshes)
   private sparkPoints!: THREE.Points;
@@ -215,6 +268,8 @@ export class RacingGameEngine {
   private trafficPool: TrafficActor[] = [];
   // Single reused flush amber glow light for the nearest actively blinking traffic car (zero floating meshes!)
   private blinkerBounceLight!: THREE.PointLight;
+  // Single reused rear brake glow bounce light behind player bumper (zero floating meshes!)
+  private brakeBounceLight!: THREE.PointLight;
 
   // Game State
   private phase: GamePhase = "menu";
@@ -278,10 +333,13 @@ export class RacingGameEngine {
   private modelsReady = false;
   private loadError: string | null = null;
 
-  // Loop
+  // Loop & FPS tracking
   private rafId = 0;
   private lastTime = 0;
   private hudEmitAcc = 0;
+  private fpsFrames = 0;
+  private fpsAcc = 0;
+  private currentFps = 60;
   private disposed = false;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -308,45 +366,58 @@ export class RacingGameEngine {
       // ignore storage errors in restricted iframes
     }
     this.isMobile = detectMobileMode();
+    this.graphics = loadGraphicsSettings(this.isMobile);
     const initW = container.clientWidth || window.innerWidth;
     const initH = Math.max(1, container.clientHeight || window.innerHeight);
     this.isPortrait = initH > initW;
     this.tuning = loadTuning();
     this.audio.setExhaustLevel(this.tuning.exhaustLevel);
 
-    // High-FPS WebGL renderer configuration (capped DPR on mobile GPUs to prevent overheating)
+    // High-FPS WebGL renderer configuration
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !this.isMobile || this.graphics.preset !== "low",
       powerPreference: "high-performance",
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
+    const initDpr = this.getTargetPixelRatio();
+    this.renderer.setPixelRatio(initDpr);
     this.renderer.setSize(initW, initH);
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.enabled = this.graphics.shadows && this.graphics.preset !== "low";
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.14;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(this.renderer.domElement);
 
     // Scene & Camera
     this.scene = new THREE.Scene();
-    this.fog = new THREE.Fog(0xc2def7, 110, 420);
+    const sunnyCfg = WEATHER_CONFIGS.sunny;
+    this.fog = new THREE.FogExp2(sunnyCfg.fogColor, sunnyCfg.fogDensity);
     this.scene.fog = this.fog;
 
     const aspect = initW / initH;
     this.currentFov = this.computeBasePlayingFov(aspect);
-    this.camera = new THREE.PerspectiveCamera(this.currentFov, aspect, 0.2, 520);
+    this.camera = new THREE.PerspectiveCamera(this.currentFov, aspect, 0.2, 540);
     this.camera.position.set(5.6, 2.7, 7.6);
 
     // Build scene components immediately so the live 3D highway shows before models finish loading
     this.initLightingAndSky();
     this.initWorldSegments();
+    this.initDistantSkyline();
     this.initWeatherParticles();
+    this.initTireSprayParticles();
     this.initCrashSparks();
     this.blinkerBounceLight = new THREE.PointLight(0xff8c00, 0, 9.5, 2.0);
     this.scene.add(this.blinkerBounceLight);
+    this.brakeBounceLight = new THREE.PointLight(0xff1a26, 0, 8.5, 1.8);
+    this.scene.add(this.brakeBounceLight);
+
+    // Initialize EffectComposer post-processing pipeline
+    this.postRig = createPostProcessingRig(this.renderer, this.scene, this.camera, initW, initH);
+    this.postRig.resize(initW, initH, initDpr);
+
     this.applyWeather(this.weather);
+    this.applyGraphicsSettings(this.graphics, false);
 
     // Handle responsive resize, orientation change, and tab visibility (desktop, mobile, iframe)
     window.addEventListener("resize", this.handleResize);
@@ -522,20 +593,20 @@ export class RacingGameEngine {
   }
 
   private initLightingAndSky(): void {
-    this.ambientLight = new THREE.AmbientLight(0xffffff, 0.45);
+    this.ambientLight = new THREE.AmbientLight(0xa67f9e, 0.44);
     this.scene.add(this.ambientLight);
 
-    this.hemiLight = new THREE.HemisphereLight(0x9cd1ff, 0x5c5346, 0.7);
+    this.hemiLight = new THREE.HemisphereLight(0xffb388, 0x3b2c40, 0.78);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff4d6, 2.3);
-    this.sunLight.position.set(55, 85, 45);
-    this.sunLight.castShadow = true;
-    const shadowSize = this.isMobile ? 1024 : 2048;
+    this.sunLight = new THREE.DirectionalLight(0xffc670, 2.85);
+    this.sunLight.position.set(56, 30, -145);
+    this.sunLight.castShadow = this.graphics.shadows && this.graphics.preset !== "low";
+    const shadowSize = this.graphics.preset === "high" ? 2048 : 1024;
     this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
     this.sunLight.shadow.camera.near = 10;
-    this.sunLight.shadow.camera.far = 220;
-    const d = 48;
+    this.sunLight.shadow.camera.far = 280;
+    const d = 52;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -544,43 +615,75 @@ export class RacingGameEngine {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Pre-generate crisp sky dome gradient textures & PMREM reflections per weather
-    (["sunny", "rainy", "snowy"] as WeatherMode[]).forEach((mode) => {
-      const cfg = WEATHER_CONFIGS[mode];
-      this.skyTextures.set(mode, createSkyGradientTexture(cfg.skyTop, cfg.skyMid, cfg.skyBottom));
-      this.envTextures.set(mode, createEnvironmentTexture(this.renderer, cfg.envBrightness));
-    });
+    // Procedural GTA 6 atmospheric sky dome + volumetric-style clouds + God rays
+    this.skySystem = createProceduralSkySystem();
+    this.scene.add(this.skySystem.mesh);
+    this.scene.add(this.skySystem.sunShaftGroup);
 
-    const skyGeo = new THREE.SphereGeometry(460, 24, 16);
-    this.skyMat = new THREE.MeshBasicMaterial({
-      map: this.skyTextures.get("sunny")!,
-      side: THREE.BackSide,
-      depthWrite: false,
-      fog: false,
-    });
-    this.skyMesh = new THREE.Mesh(skyGeo, this.skyMat);
-    this.scene.add(this.skyMesh);
+    // Bake initial live PMREM cubemap directly from the procedural sky dome
+    this.rebakeEnvironment(this.weather);
+  }
+
+  private rebakeEnvironment(mode: WeatherMode): void {
+    if (this.envWeatherKey === mode && this.currentEnvRT) return;
+    const oldRT = this.currentEnvRT;
+    try {
+      const nextRT = bakeSkyEnvironmentPMREM(this.renderer, mode);
+      this.currentEnvRT = nextRT;
+      this.envWeatherKey = mode;
+      this.scene.environment = nextRT.texture;
+      if (oldRT) oldRT.dispose();
+    } catch {
+      // keep existing env map on constrained mobile GPUs
+    }
   }
 
   private initWorldSegments(): void {
-    const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    const maxAniso = Math.min(this.isMobile ? 4 : 8, this.renderer.capabilities.getMaxAnisotropy());
     this.roadTextures = createRoadTextures(maxAniso);
-    const sidewalkTex = createSidewalkTexture(maxAniso);
+    this.sidewalkTextures = createSidewalkTextures(maxAniso);
     this.facadeSets = createBuildingFacades(maxAniso);
 
     this.roadMat = new THREE.MeshStandardMaterial({
       map: this.roadTextures.map,
       roughnessMap: this.roadTextures.roughnessMap,
-      roughness: 0.76,
-      metalness: 0.08,
-      envMapIntensity: 0.6,
+      bumpMap: this.roadTextures.bumpMap,
+      bumpScale: 0.032,
+      roughness: 0.56,
+      metalness: 0.16,
+      envMapIntensity: 1.05,
+    });
+
+    // Subtle snowy frost/slush overlay along road shoulders and lane edges
+    this.roadFrostMat = new THREE.MeshBasicMaterial({
+      map: this.roadTextures.frostMap,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+
+    // Reflective cat's-eye road studs mounted flush on lane dividers (zero floating lights!)
+    this.roadStudMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      emissive: 0xffd28a,
+      emissiveIntensity: 1.6,
+      roughness: 0.2,
+      metalness: 0.65,
     });
 
     const sidewalkMat = new THREE.MeshStandardMaterial({
-      map: sidewalkTex,
+      map: this.sidewalkTextures.map,
+      bumpMap: this.sidewalkTextures.bumpMap,
+      bumpScale: 0.024,
+      roughnessMap: this.sidewalkTextures.roughnessMap,
       roughness: 0.88,
       metalness: 0.04,
     });
+
+    // Initialize shared palm tree geometry/material cache
+    this.palmGeos = createPalmTreeGeometryCache();
+    this.palmMats = createPalmTreeMaterials();
+    this.palmActors = [];
 
     const curbMat = new THREE.MeshStandardMaterial({
       color: 0xbec5ce,
@@ -672,6 +775,10 @@ export class RacingGameEngine {
     const roadGeo = new THREE.PlaneGeometry(TOTAL_ASPHALT_WIDTH, SEGMENT_LENGTH);
     roadGeo.rotateX(-Math.PI / 2);
 
+    const studGeo = new THREE.BoxGeometry(0.14, 0.036, 0.24);
+    const roadFrostGeo = new THREE.PlaneGeometry(TOTAL_ASPHALT_WIDTH, SEGMENT_LENGTH);
+    roadFrostGeo.rotateX(-Math.PI / 2);
+
     const sideGroundGeo = new THREE.PlaneGeometry(140, SEGMENT_LENGTH);
     sideGroundGeo.rotateX(-Math.PI / 2);
 
@@ -707,6 +814,20 @@ export class RacingGameEngine {
       const roadMesh = new THREE.Mesh(roadGeo, this.roadMat);
       roadMesh.receiveShadow = true;
       group.add(roadMesh);
+
+      // Subtle snowy shoulder frost overlay (visible in Snowy mode)
+      const roadFrost = new THREE.Mesh(roadFrostGeo, this.roadFrostMat);
+      roadFrost.position.y = 0.014;
+      group.add(roadFrost);
+
+      // Reflective cat's-eye road studs mounted flush on lane dividers
+      for (const dividerX of [-3.6, 0, 3.6]) {
+        for (let sz = -SEGMENT_LENGTH / 2 + 6.25; sz < SEGMENT_LENGTH / 2; sz += 12.5) {
+          const stud = new THREE.Mesh(studGeo, this.roadStudMat);
+          stud.position.set(dividerX, 0.018, sz);
+          group.add(stud);
+        }
+      }
 
       // Extended outer urban ground plane
       for (const side of [-1, 1]) {
@@ -776,6 +897,29 @@ export class RacingGameEngine {
           const roadPool = new THREE.Mesh(lampPoolGeo, this.streetLampLightMat);
           roadPool.position.set(poleX - side * 3.1, 0.025, lz);
           group.add(roadPool);
+        }
+
+        // Pooled coastal Vice City palm trees positioned safely BEHIND pedestrian lanes
+        // (sidewalk ends at ±15.77, building fronts start >= ±17.57, so ±16.55 never clips pedestrians or buildings!)
+        if (this.palmGeos && this.palmMats) {
+          const palmSlots = [-18, 8];
+          for (let pi = 0; pi < palmSlots.length; pi++) {
+            const isExtra = pi === 1 && i % 2 === 1;
+            const lean = (side === -1 ? -Math.PI * 0.14 : Math.PI * 0.86) + (rand() - 0.5) * 0.45;
+            const palm = buildPalmTree(this.palmGeos, this.palmMats, lean);
+            const palmX = side * (16.5 + rand() * 0.35);
+            const palmZ = palmSlots[pi] + (rand() - 0.5) * 5;
+            const s = 0.86 + rand() * 0.34;
+            palm.scale.set(s, s, s);
+            palm.position.set(palmX, 0, palmZ);
+            group.add(palm);
+            this.palmActors.push({
+              group: palm,
+              phase: rand() * Math.PI * 2,
+              baseYaw: lean,
+              isExtra,
+            });
+          }
         }
 
         // Rows of tall residential apartment buildings ("domlar") on both sides
@@ -848,6 +992,150 @@ export class RacingGameEngine {
       this.scene.add(group);
       this.worldSegments.push({ group, z: segZ });
     }
+  }
+
+  private initDistantSkyline(): void {
+    this.skylineTexSet = createSkylineFacadeTexture();
+    this.skylineMat = new THREE.MeshStandardMaterial({
+      map: this.skylineTexSet.map,
+      emissiveMap: this.skylineTexSet.emissiveMap,
+      emissive: new THREE.Color(0xffd6a0),
+      emissiveIntensity: 0.72,
+      roughness: 0.35,
+      metalness: 0.65,
+      envMapIntensity: 1.4,
+    });
+
+    const group = new THREE.Group();
+    let seed = 7109;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    // Vice City-style distant skyscraper horizon arc (follows camera Z with gentle parallax)
+    const count = 34;
+    for (let i = 0; i < count; i++) {
+      const frac = i / (count - 1);
+      // Fan from left flank (-145 deg) across far horizon (-Z) to right flank (+145 deg)
+      const angle = (frac - 0.5) * Math.PI * 1.15;
+      const dist = 335 + rand() * 55;
+      const x = Math.sin(angle) * dist;
+      const z = -Math.cos(angle) * dist;
+
+      // Keep center directly behind the low golden sun slightly lower so sun shafts shine dramatically!
+      const nearSun = Math.abs(Math.sin(angle) - 0.28) < 0.16;
+      const w = 18 + rand() * 24;
+      const d = 18 + rand() * 20;
+      const h = nearSun ? 42 + rand() * 42 : 68 + rand() * 110;
+
+      const geo = new THREE.BoxGeometry(w, h, d);
+      const tower = new THREE.Mesh(geo, this.skylineMat);
+      tower.position.set(x, h * 0.5 - 6, z);
+      group.add(tower);
+
+      // Subtle stepped crown on tallest towers
+      if (h > 105) {
+        const crownGeo = new THREE.BoxGeometry(w * 0.58, 18 + rand() * 14, d * 0.58);
+        const crown = new THREE.Mesh(crownGeo, this.skylineMat);
+        crown.position.set(x, h + 3, z);
+        group.add(crown);
+      }
+    }
+
+    this.skylineGroup = group;
+    this.scene.add(group);
+  }
+
+  private initTireSprayParticles(): void {
+    const count = this.isMobile ? 70 : 120;
+    this.tireSprayPositions = new Float32Array(count * 3);
+    this.tireSprayData = [];
+    for (let i = 0; i < count; i++) {
+      this.tireSprayData.push({ vx: 0, vy: 0, vz: 0, life: 1, maxLife: 1 });
+      this.tireSprayPositions[i * 3 + 1] = -999;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(this.tireSprayPositions, 3));
+    this.tireSprayTex = createSoftGlowTexture(
+      "rgba(245,245,250,0.68)",
+      "rgba(205,212,222,0.16)"
+    );
+    this.tireSprayMat = new THREE.PointsMaterial({
+      map: this.tireSprayTex,
+      color: 0xdcc4aa,
+      size: 1.05,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    this.tireSprayPoints = new THREE.Points(geo, this.tireSprayMat);
+    this.tireSprayPoints.frustumCulled = false;
+    this.scene.add(this.tireSprayPoints);
+  }
+
+  private emitTireSpray(x: number, y: number, z: number, vx: number, vy: number, vz: number, maxLife: number): void {
+    const idx = this.tireSprayCursor % this.tireSprayData.length;
+    this.tireSprayCursor = (this.tireSprayCursor + 1) % this.tireSprayData.length;
+    const p = this.tireSprayData[idx];
+    p.life = 0;
+    p.maxLife = maxLife;
+    p.vx = vx;
+    p.vy = vy;
+    p.vz = vz;
+    this.tireSprayPositions[idx * 3] = x;
+    this.tireSprayPositions[idx * 3 + 1] = y;
+    this.tireSprayPositions[idx * 3 + 2] = z;
+  }
+
+  private updateTireSpray(dt: number): void {
+    const enabled = this.graphics.tireEffects && this.graphics.preset !== "low";
+    this.tireSprayPoints.visible = enabled;
+    if (!enabled) return;
+
+    const turning = Math.abs(this.playerVelX);
+    const shouldEmit =
+      this.speed > 4 &&
+      ((this.phase === "playing" &&
+        (this.weather === "rainy" || this.weather === "snowy" || this.speed > 26 || turning > 2.2)) ||
+        (this.phase === "menu" && (this.weather === "rainy" || this.weather === "snowy")));
+
+    if (shouldEmit && this.playerCar) {
+      const rate =
+        this.weather === "rainy" ? 0.024 : this.weather === "snowy" ? 0.028 : 0.048;
+      this.tireSprayEmitAcc += dt;
+      if (this.tireSprayEmitAcc >= rate) {
+        this.tireSprayEmitAcc = 0;
+        const speedFactor = Math.min(1.5, this.speed / 45);
+        for (const side of [-0.78, 0.78]) {
+          const rx = this.playerX + side + (Math.random() - 0.5) * 0.16;
+          this.emitTireSpray(
+            rx,
+            0.14 + Math.random() * 0.1,
+            1.75 + Math.random() * 0.25,
+            side * (0.45 + Math.random() * 0.65) - this.playerVelX * 0.12,
+            0.45 + Math.random() * 0.9 * speedFactor,
+            this.speed * 0.22 + 3.0,
+            this.weather === "rainy" ? 0.48 : 0.42
+          );
+        }
+      }
+    }
+
+    for (let i = 0; i < this.tireSprayData.length; i++) {
+      const p = this.tireSprayData[i];
+      if (p.life >= p.maxLife) {
+        this.tireSprayPositions[i * 3 + 1] = -999;
+        continue;
+      }
+      p.life += dt;
+      p.vy -= 1.2 * dt;
+      this.tireSprayPositions[i * 3] += p.vx * dt;
+      this.tireSprayPositions[i * 3 + 1] = Math.max(0.06, this.tireSprayPositions[i * 3 + 1] + p.vy * dt);
+      this.tireSprayPositions[i * 3 + 2] += p.vz * dt;
+    }
+    (this.tireSprayPoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
   }
 
   private initWeatherParticles(): void {
@@ -1117,23 +1405,17 @@ export class RacingGameEngine {
     this.weather = mode;
     const cfg = WEATHER_CONFIGS[mode];
 
-    // Sky & Fog
-    const skyTex = this.skyTextures.get(mode);
-    if (skyTex) {
-      this.skyMat.map = skyTex;
-      this.skyMat.needsUpdate = true;
-    }
+    // Procedural Sky Dome & Exponential Horizon Fog
+    this.skySystem.setWeather(mode);
     this.fog.color.setHex(cfg.fogColor);
-    this.fog.near = cfg.fogNear;
-    this.fog.far = cfg.fogFar;
+    this.fog.density = cfg.fogDensity;
     this.scene.background = new THREE.Color(cfg.fogColor);
 
-    // Crisp IBL reflections (makes cars pop & wet road glisten in Rainy mode!)
-    const envTex = this.envTextures.get(mode);
-    if (envTex) this.scene.environment = envTex;
+    // Live PMREM IBL baked directly from the procedural sky dome (disposes old RT cleanly!)
+    this.rebakeEnvironment(mode);
     this.renderer.toneMappingExposure = cfg.toneMappingExposure;
 
-    // Lights
+    // Lights synced cleanly with procedural sun vector
     this.ambientLight.color.setHex(cfg.ambientColor);
     this.ambientLight.intensity = cfg.ambientIntensity;
     this.hemiLight.color.setHex(cfg.hemiSky);
@@ -1141,14 +1423,30 @@ export class RacingGameEngine {
     this.hemiLight.intensity = cfg.hemiIntensity;
     this.sunLight.color.setHex(cfg.sunColor);
     this.sunLight.intensity = cfg.sunIntensity;
-    this.sunLight.position.set(cfg.sunPos[0], cfg.sunPos[1], cfg.sunPos[2]);
+    const sunDir = getWeatherSunDirection(mode);
+    this.sunLight.position.copy(sunDir).multiplyScalar(145);
 
-    // Road surface wetness & reflection
+    // Road PBR wetness, puddle reflections & snowy frost overlay
     this.roadMat.roughness = cfg.roadRoughness;
     this.roadMat.metalness = cfg.roadMetalness;
     this.roadMat.envMapIntensity = cfg.roadEnvIntensity;
     this.roadMat.color.setHex(cfg.roadColorTint);
     this.roadMat.needsUpdate = true;
+
+    this.roadFrostMat.opacity = cfg.roadSnowFrostOpacity;
+    this.roadFrostMat.visible = cfg.roadSnowFrostOpacity > 0.01;
+
+    // Reflective cat's-eye road studs catch Bloom warmly/coolly per weather
+    if (mode === "sunny") {
+      this.roadStudMat.emissive.setHex(0xffc970);
+      this.roadStudMat.emissiveIntensity = 1.65;
+    } else if (mode === "rainy") {
+      this.roadStudMat.emissive.setHex(0xffdfa0);
+      this.roadStudMat.emissiveIntensity = 2.6;
+    } else {
+      this.roadStudMat.emissive.setHex(0xa8d8ff);
+      this.roadStudMat.emissiveIntensity = 1.75;
+    }
 
     // Sidewalk & rooftop snow blankets
     for (const m of this.sidewalkSnowMats) {
@@ -1160,32 +1458,128 @@ export class RacingGameEngine {
       m.visible = cfg.roofSnowOpacity > 0.01;
     }
 
-    // Building windows glow warmly in Rainy/Snowy weather
+    // Building windows & distant Vice City skyline glow
     for (const bm of this.buildingMats) {
       bm.emissiveIntensity = cfg.windowGlowMultiplier;
     }
+    if (this.skylineMat) {
+      this.skylineMat.emissiveIntensity =
+        this.graphics.preset === "low" ? cfg.windowGlowMultiplier * 0.45 : cfg.windowGlowMultiplier * 1.15;
+    }
 
-    // Streetlight glow & asphalt pools
-    this.streetLampGlowMat.opacity = Math.min(0.85, 0.14 + cfg.streetLightIntensity * 0.4);
-    this.streetLampLightMat.opacity = Math.min(0.55, cfg.streetLightIntensity * 0.28);
+    // Streetlight glow & asphalt pools (always attached to pole meshes)
+    this.streetLampGlowMat.opacity = Math.min(0.88, 0.16 + cfg.streetLightIntensity * 0.42);
+    this.streetLampLightMat.opacity = Math.min(0.62, cfg.streetLightIntensity * 0.3);
+    this.streetLampBulbMat.color.setHex(mode === "snowy" ? 0xedf6ff : 0xfff0c8);
 
-    // Rain / Snow particles
+    // Rain / Snow particles & lightning reset
     this.rainLines.visible = cfg.rainVisible;
     this.snowPoints.visible = cfg.snowVisible;
+    if (mode !== "rainy") this.lightningIntensity = 0;
+
+    // Tire spray tint & density per weather
+    if (this.tireSprayMat) {
+      if (mode === "rainy") {
+        this.tireSprayMat.color.setHex(0xcbe0f5);
+        this.tireSprayMat.opacity = 0.38;
+        this.tireSprayMat.size = 1.25;
+      } else if (mode === "snowy") {
+        this.tireSprayMat.color.setHex(0xf4f8ff);
+        this.tireSprayMat.opacity = 0.46;
+        this.tireSprayMat.size = 1.18;
+      } else {
+        this.tireSprayMat.color.setHex(0xe5b892);
+        this.tireSprayMat.opacity = 0.19;
+        this.tireSprayMat.size = 0.92;
+      }
+    }
 
     // Player cars invisible SpotLights (no floating meshes attached to any car)
     const hlOn = cfg.headlightsOn;
-    const spotIntensity = hlOn ? (mode === "rainy" ? 56 : 28) : 0;
+    const spotIntensity = hlOn ? cfg.headlightSpotIntensity : 0;
     this.playerCars.forEach((car) => {
       for (const s of car.headlightSpots) s.intensity = spotIntensity;
     });
 
     // Traffic car built-in GLB headlight & taillight materials (O(1), no floating meshes)
     if (this.trafficTemplate) {
-      this.trafficTemplate.sharedHeadlightMat.emissiveIntensity = cfg.headlightsOn ? 3.2 : 0.25;
-      this.trafficTemplate.sharedTaillightMat.emissiveIntensity = cfg.headlightsOn ? 3.0 : 1.5;
+      this.trafficTemplate.sharedHeadlightMat.emissiveIntensity = cfg.headlightsOn
+        ? mode === "rainy"
+          ? 4.0
+          : mode === "sunny"
+          ? 2.2
+          : 3.1
+        : 0.25;
+      this.trafficTemplate.sharedTaillightMat.emissiveIntensity = cfg.headlightsOn
+        ? mode === "rainy"
+          ? 3.8
+          : 2.6
+        : 1.5;
     }
 
+    this.postRig?.applySettings(this.graphics, mode);
+    this.emitHud();
+  }
+
+  public getTargetPixelRatio(): number {
+    const raw = window.devicePixelRatio || 1;
+    if (this.graphics.preset === "low") return 1.0;
+    if (this.graphics.preset === "medium") return Math.min(raw, 1.5);
+    return Math.min(raw, 2.0);
+  }
+
+  public getGraphicsSettings(): GraphicsSettings {
+    return { ...this.graphics };
+  }
+
+  public applyGraphicsSettings(next: GraphicsSettings, persist = true): void {
+    this.graphics = { ...next };
+    if (persist) saveGraphicsSettings(this.graphics);
+
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const dpr = this.getTargetPixelRatio();
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(w, h);
+    this.postRig?.resize(w, h, dpr);
+
+    // Dynamic Shadows (contact AO always remains ON!)
+    const shadowsEnabled = this.graphics.shadows && this.graphics.preset !== "low";
+    this.renderer.shadowMap.enabled = shadowsEnabled;
+    this.sunLight.castShadow = shadowsEnabled;
+    if (shadowsEnabled) {
+      const targetSize = this.graphics.preset === "high" ? 2048 : 1024;
+      if (this.sunLight.shadow.mapSize.x !== targetSize) {
+        this.sunLight.shadow.mapSize.set(targetSize, targetSize);
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+      }
+    }
+    this.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.material) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          m.needsUpdate = true;
+        }
+      }
+    });
+
+    // Palm tree density (lighter on Past preset)
+    for (const p of this.palmActors) {
+      if (p.isExtra) {
+        p.group.visible = this.graphics.preset !== "low";
+      }
+    }
+
+    // Skyline emissive glow
+    if (this.skylineMat) {
+      const cfg = WEATHER_CONFIGS[this.weather];
+      this.skylineMat.emissiveIntensity =
+        this.graphics.preset === "low" ? cfg.windowGlowMultiplier * 0.45 : cfg.windowGlowMultiplier * 1.15;
+    }
+
+    // Post-processing composer passes
+    this.postRig?.applySettings(this.graphics, this.weather);
     this.emitHud();
   }
 
@@ -1194,7 +1588,7 @@ export class RacingGameEngine {
     this.audio.unlock();
 
     this.phase = "playing";
-    this.speed = CRUISE_SPEED_MPS;
+    this.speed = 0; // Start completely stationary until player presses Gas / W / ArrowUp
     this.playerX = 1.8;
     this.playerVelX = 0;
     this.steerAngle = 0;
@@ -1212,6 +1606,7 @@ export class RacingGameEngine {
     this.resetInputs();
     this.resetCrashParticles();
     this.spawnCooldown = 0.25;
+    this.brakeBounceLight.intensity = 0;
 
     if (this.playerCar) {
       this.playerCar.root.position.set(this.playerX, 0, 0);
@@ -1231,6 +1626,7 @@ export class RacingGameEngine {
     if (this.phase === "playing") {
       this.phase = "paused";
       this.resetInputs();
+      this.brakeBounceLight.intensity = 0;
       this.audio.updateEngine(0, false, false);
       this.emitHud();
     }
@@ -1256,6 +1652,7 @@ export class RacingGameEngine {
     this.cameraShake = 0;
     this.crashTimer = 0;
     this.crashRealTime = 0;
+    this.brakeBounceLight.intensity = 0;
     this.resetCrashParticles();
     this.audio.updateEngine(0, false, false);
     if (this.playerCar) {
@@ -1519,10 +1916,12 @@ export class RacingGameEngine {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.isMobile = detectMobileMode();
     this.isPortrait = h > w;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
+    const dpr = this.getTargetPixelRatio();
+    this.renderer.setPixelRatio(dpr);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.postRig?.resize(w, h, dpr);
   };
 
   private handleVisibilityChange = (): void => {
@@ -1558,6 +1957,7 @@ export class RacingGameEngine {
       loadingProgress: this.loadingProgress,
       modelsReady: this.modelsReady,
       loadError: this.loadError,
+      fps: this.currentFps,
     });
   }
 
@@ -1569,12 +1969,31 @@ export class RacingGameEngine {
     this.lastTime = now;
     const dt = Math.min(rawDt, 0.05); // clamp dt for rock-solid physics
 
+    // Track smoothed FPS
+    this.fpsFrames += 1;
+    this.fpsAcc += rawDt;
+    if (this.fpsAcc >= 0.45) {
+      this.currentFps = Math.max(1, Math.round(this.fpsFrames / this.fpsAcc));
+      this.fpsFrames = 0;
+      this.fpsAcc = 0;
+    }
+
     if (this.phase !== "paused") {
       this.elapsedTime += dt;
       this.update(dt);
     }
 
-    this.renderer.render(this.scene, this.camera);
+    // Bypass EffectComposer completely on Past preset or when Bloom & Color Grading are both OFF
+    if (this.postRig && this.postRig.shouldUseComposer(this.graphics)) {
+      const speedPull =
+        this.phase === "playing"
+          ? Math.max(0, Math.min(1, (this.speed - 45) / 55)) + (this.isNitroActive ? 0.35 : 0)
+          : 0;
+      this.postRig.setSpeedPull(Math.min(1, speedPull));
+      this.postRig.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   };
 
   private update(dt: number): void {
@@ -1588,7 +2007,49 @@ export class RacingGameEngine {
       this.updateGameOver(dt);
     }
 
+    // Subtle occasional distant sky lightning flash in Rainy mode
+    if (this.weather === "rainy") {
+      if (this.lightningIntensity > 0) {
+        this.lightningIntensity = Math.max(0, this.lightningIntensity - dt * 3.8);
+      } else {
+        this.lightningCooldown -= dt;
+        if (this.lightningCooldown <= 0) {
+          this.lightningCooldown = 7 + Math.random() * 11;
+          this.lightningIntensity = 0.8 + Math.random() * 0.4;
+        }
+      }
+      this.sunLight.intensity = WEATHER_CONFIGS.rainy.sunIntensity + this.lightningIntensity * 2.2;
+    }
+
+    // Keep procedural sky dome + God rays synced to camera position (infinite horizon!)
+    const showSunShafts =
+      this.graphics.preset === "high" && this.graphics.bloomAndRays && this.weather === "sunny";
+    this.skySystem.update(
+      this.elapsedTime,
+      this.camera.position,
+      this.weather,
+      this.lightningIntensity,
+      showSunShafts,
+      this.graphics.preset === "high"
+    );
+
+    // Subtle parallax on distant Vice City skyline silhouette
+    if (this.skylineGroup) {
+      this.skylineGroup.position.set(this.camera.position.x * 0.45, 0, this.camera.position.z);
+    }
+
+    // Gentle breeze sway on palm trees (skip extra work on Past preset)
+    if (this.graphics.preset !== "low") {
+      const swayAmp = this.weather === "rainy" ? 0.055 : 0.024;
+      const swaySpeed = this.weather === "rainy" ? 2.4 : 1.15;
+      for (const p of this.palmActors) {
+        if (!p.group.visible) continue;
+        p.group.rotation.z = Math.sin(this.elapsedTime * swaySpeed + p.phase) * swayAmp;
+      }
+    }
+
     this.updateWeatherParticles(dt);
+    this.updateTireSpray(dt);
     if (this.sparksActive) this.updateCrashSparks(dt);
     if (this.smokeActive) this.updateSmokeParticles(dt);
 
@@ -1702,8 +2163,9 @@ export class RacingGameEngine {
     // Engine upgrade stats
     const engineSpec = ENGINE_UPGRADES[this.tuning.engineLevel];
 
-    // Nitro logic
-    const wantNitro = this.input.nitro && this.nitro > 2;
+    // Nitro logic (braking cancels nitro so brake always wins cleanly)
+    const braking = this.input.down;
+    const wantNitro = this.input.nitro && !braking && this.nitro > 2;
     this.isNitroActive = wantNitro;
     if (this.isNitroActive) {
       this.nitro = Math.max(0, this.nitro - NITRO_DRAIN_PER_SEC * engineSpec.nitroDrainMultiplier * dt);
@@ -1711,32 +2173,40 @@ export class RacingGameEngine {
       this.nitro = Math.min(100, this.nitro + NITRO_REFILL_PER_SEC * dt);
     }
 
-    // Smooth forward acceleration, braking, and progressive top-speed ramp scaled by Engine level
+    // True manual throttle physics: ZERO auto-acceleration when gas is not held (unless AVTO-GAZ is ON)
     const difficultyBoost = Math.min(12, this.distanceM * 0.0022);
     const baseMax = engineSpec.maxSpeedMps + difficultyBoost;
     const targetMax = this.isNitroActive
       ? engineSpec.nitroMaxSpeedMps + difficultyBoost * 0.6
       : baseMax;
 
-    const gasPressed = this.input.up || (this.autoGas && !this.input.down);
+    const gasPressed = this.input.up || (this.autoGas && !braking);
     if (this.isNitroActive) {
       this.speed += (targetMax - this.speed) * Math.min(1, dt * 3.4 * engineSpec.nitroAccelMultiplier);
-    } else if (this.input.down) {
-      this.speed -= 42 * dt;
+    } else if (braking) {
+      this.speed -= BRAKE_DECEL_MPS2 * dt;
     } else if (gasPressed) {
-      this.speed += 28 * engineSpec.accelMultiplier * dt;
+      this.speed += THROTTLE_ACCEL_MPS2 * engineSpec.accelMultiplier * dt;
     } else {
-      // Gentle cruising inertia toward dynamic floor so traffic always feels exciting
-      const cruiseTarget = Math.min(baseMax * 0.62, CRUISE_SPEED_MPS + 12 + difficultyBoost * 0.5);
-      this.speed += (cruiseTarget - this.speed) * Math.min(1, dt * 0.9 * engineSpec.accelMultiplier);
+      // Natural coasting rolling + aerodynamic drag all the way down to 0 KM/H
+      const drag = COAST_DRAG_MPS2 + this.speed * COAST_DRAG_LINEAR;
+      this.speed -= drag * dt;
     }
     this.speed = Math.max(MIN_SPEED_MPS, Math.min(targetMax, this.speed));
+    if (this.speed < 0.08 && !gasPressed && !this.isNitroActive) {
+      this.speed = 0;
+    }
 
-    // Responsive steering with crisp inertia & body roll
+    // Scale lateral steering smoothly with forward speed so a stopped car does not crab sideways
     const steerInput = (this.input.right ? 1 : 0) - (this.input.left ? 1 : 0);
-    const lateralResponsiveness = 11.2 + Math.min(4.2, (this.speed - 20) * 0.08);
+    const steerSpeedScale = Math.min(1, this.speed / 12);
+    const lateralResponsiveness =
+      steerSpeedScale * (11.2 + Math.min(4.2, Math.max(0, this.speed - 20) * 0.08));
     const targetVelX = steerInput * lateralResponsiveness;
     this.playerVelX += (targetVelX - this.playerVelX) * Math.min(1, dt * 13);
+    if (this.speed === 0 && Math.abs(this.playerVelX) < 0.05) {
+      this.playerVelX = 0;
+    }
     this.playerX += this.playerVelX * dt;
 
     // Guardrail containment with subtle bump
@@ -1759,8 +2229,14 @@ export class RacingGameEngine {
       this.playerCar.root.position.x = this.playerX;
       this.playerCar.bodyTilt.rotation.z = this.bodyRoll;
       this.playerCar.bodyTilt.rotation.y = targetYaw;
-      // Slight squat under nitro boost, slight nose dive under braking
-      const targetPitch = this.isNitroActive ? 0.018 : this.input.down ? -0.022 : 0;
+      // Slight squat under nitro boost / hard accel, slight nose dive under braking
+      const targetPitch = this.isNitroActive
+        ? 0.018
+        : braking && this.speed > 0.2
+        ? -0.028
+        : gasPressed && this.speed < baseMax * 0.92
+        ? 0.01
+        : 0;
       this.playerCar.bodyTilt.rotation.x += (targetPitch - this.playerCar.bodyTilt.rotation.x) * Math.min(1, dt * 10);
 
       for (const sp of this.playerCar.wheelSteerPivots) {
@@ -1773,29 +2249,36 @@ export class RacingGameEngine {
         const flicker = 0.85 + Math.random() * 0.55;
         this.playerCar.nitroFlames.scale.set(1, 1, flicker);
       }
+
+      // Subtle red brake-light glow bounce on asphalt right behind player bumper when braking
+      if (braking) {
+        this.brakeBounceLight.position.set(this.playerX, 0.62, this.playerCar.size.z * 0.5 + 0.35);
+        this.brakeBounceLight.intensity = this.weather === "rainy" ? 16.5 : 10.5;
+      } else {
+        this.brakeBounceLight.intensity = 0;
+      }
     }
 
     const forwardDist = this.speed * dt;
-    this.distanceM += forwardDist;
-    // Score scales with speed and combo multiplier
-    this.score += forwardDist * (0.45 + (this.speed / engineSpec.maxSpeedMps) * 0.55) * (this.isNitroActive ? 1.5 : 1);
-
-    this.scrollWorld(forwardDist);
+    if (forwardDist > 0) {
+      this.distanceM += forwardDist;
+      // Score only grows while the car is actually driving
+      this.score += forwardDist * (0.45 + (this.speed / engineSpec.maxSpeedMps) * 0.55) * (this.isNitroActive ? 1.5 : 1);
+      this.scrollWorld(forwardDist);
+      this.spinPlayerWheels(forwardDist);
+    }
+    // Pedestrians and traffic keep moving naturally even when player is stopped at 0 KM/H!
     this.updatePedestrians(dt, forwardDist);
-    this.spinPlayerWheels(forwardDist);
     this.updateTraffic(dt);
 
-    // Update engine audio
-    this.audio.updateEngine(
-      Math.min(1, (this.speed - MIN_SPEED_MPS) / (engineSpec.maxSpeedMps - MIN_SPEED_MPS)),
-      true,
-      this.isNitroActive
-    );
+    // Update engine audio (settles cleanly to calm low idle purr at 0 KM/H)
+    const audioSpeedRatio = Math.max(0, Math.min(1, this.speed / engineSpec.maxSpeedMps));
+    this.audio.updateEngine(audioSpeedRatio, true, this.isNitroActive);
 
-    // Adaptive chase camera FOV & pullback (unchanged on desktop/landscape, wider & higher on portrait phones)
+    // Adaptive chase camera FOV & pullback (rests cleanly at baseFov when stopped)
     const portraitBlend = this.getPortraitBlend(this.camera.aspect);
     const baseFov = this.computeBasePlayingFov(this.camera.aspect);
-    const speedRatio = (this.speed - CRUISE_SPEED_MPS) / (engineSpec.maxSpeedMps - CRUISE_SPEED_MPS);
+    const speedRatio = Math.max(0, this.speed / engineSpec.maxSpeedMps);
     const targetFov = baseFov + speedRatio * (11 - portraitBlend * 3) + (this.isNitroActive ? 14 - portraitBlend * 6 : 0);
     this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 6);
     this.camera.fov = this.currentFov;
@@ -2359,6 +2842,7 @@ export class RacingGameEngine {
     // Enter cinematic 'crashing' sequence instead of instantly freezing into Game Over
     this.phase = "crashing";
     this.resetInputs();
+    this.brakeBounceLight.intensity = 0;
     this.cameraShake = 0.88;
     this.crashTimer = 0;
     this.crashRealTime = 0;
@@ -2548,8 +3032,23 @@ export class RacingGameEngine {
     this.envPropTemplates?.dispose();
     this.envPropTemplates = null;
     this.roadTextures?.dispose();
-    this.skyTextures.forEach((t) => t.dispose());
-    this.envTextures.forEach((t) => t.dispose());
+    this.sidewalkTextures?.dispose();
+    this.roadMat?.dispose();
+    this.roadFrostMat?.dispose();
+    this.roadStudMat?.dispose();
+    this.palmGeos?.dispose();
+    this.palmMats?.dispose();
+    this.skylineTexSet?.dispose();
+    this.skylineMat?.dispose();
+    this.tireSprayTex?.dispose();
+    this.tireSprayMat?.dispose();
+    this.skySystem?.dispose();
+    this.postRig?.dispose();
+    this.postRig = null;
+    if (this.currentEnvRT) {
+      this.currentEnvRT.dispose();
+      this.currentEnvRT = null;
+    }
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

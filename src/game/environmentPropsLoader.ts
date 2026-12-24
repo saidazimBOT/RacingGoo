@@ -19,6 +19,7 @@ import {
   TRASHCAN_OFFSET_FROM_BENCH_EDGE,
   TRASHCAN_TARGET_HEIGHT,
 } from "./constants";
+import { createSoftGlowTexture } from "./textures";
 
 export interface BenchTemplate {
   normalizedRoot: THREE.Group;
@@ -268,9 +269,28 @@ export async function loadEnvironmentPropTemplates(
   return { bench, trashcan, pedestrian, dispose };
 }
 
+let sharedPropShadowTex: THREE.CanvasTexture | null = null;
+let sharedPropShadowMat: THREE.MeshBasicMaterial | null = null;
+
+function getSharedPropShadowMat(): THREE.MeshBasicMaterial {
+  if (!sharedPropShadowTex) {
+    sharedPropShadowTex = createSoftGlowTexture("rgba(0,0,0,0.85)", "rgba(0,0,0,0.38)");
+  }
+  if (!sharedPropShadowMat) {
+    sharedPropShadowMat = new THREE.MeshBasicMaterial({
+      map: sharedPropShadowTex,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    });
+  }
+  return sharedPropShadowMat;
+}
+
 /**
  * Create a paired roadside Bench + Trashcan group with bottom at local y = 0.
  * Place the returned group at y = SIDEWALK_TOP_Y.
+ * Includes soft grounding contact AO shadow quads underneath both props.
  * `side`: -1 (left sidewalk, bench faces +X toward road) or +1 (right sidewalk, bench faces -X toward road).
  */
 export function createBenchTrashcanPair(
@@ -279,6 +299,7 @@ export function createBenchTrashcanPair(
   side: -1 | 1
 ): THREE.Group {
   const pair = new THREE.Group();
+  const aoMat = getSharedPropShadowMat();
 
   const bench = benchTpl.normalizedRoot.clone(true);
   // Raw bench.glb backrest is on +X (seat faces -X).
@@ -288,18 +309,33 @@ export function createBenchTrashcanPair(
   enableShadows(bench);
   pair.add(bench);
 
+  // Subtle grounding contact AO quad under bench
+  const benchAO = new THREE.Mesh(
+    new THREE.PlaneGeometry(benchTpl.size.x * 1.45, benchTpl.size.z * 1.18),
+    aoMat
+  );
+  benchAO.rotation.x = -Math.PI / 2;
+  benchAO.position.set(0, 0.012, 0);
+  pair.add(benchAO);
+
   const trashcan = trashcanTpl.normalizedRoot.clone(true);
   const benchHalfLen = benchTpl.size.z * 0.5;
   // Alternate trashcan placement slightly ahead/behind the bench by side for a natural look
   const trashOffsetSign = side === -1 ? 1 : -1;
-  trashcan.position.set(
-    0,
-    0,
-    trashOffsetSign * (benchHalfLen + TRASHCAN_OFFSET_FROM_BENCH_EDGE)
-  );
+  const trashZ = trashOffsetSign * (benchHalfLen + TRASHCAN_OFFSET_FROM_BENCH_EDGE);
+  trashcan.position.set(0, 0, trashZ);
   trashcan.rotation.y = Math.random() * Math.PI * 2;
   enableShadows(trashcan);
   pair.add(trashcan);
+
+  // Subtle grounding contact AO quad under trashcan
+  const trashAO = new THREE.Mesh(
+    new THREE.PlaneGeometry(trashcanTpl.size.x * 1.55, trashcanTpl.size.z * 1.55),
+    aoMat
+  );
+  trashAO.rotation.x = -Math.PI / 2;
+  trashAO.position.set(0, 0.012, trashZ);
+  pair.add(trashAO);
 
   return pair;
 }
