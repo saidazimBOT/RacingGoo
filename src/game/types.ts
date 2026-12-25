@@ -11,7 +11,26 @@ export interface GraphicsSettings {
   showFps: boolean;
 }
 
-export type GamePhase = "menu" | "playing" | "paused" | "crashing" | "gameover";
+export type GameMode = "endless" | "race" | "police";
+
+export type GamePhase =
+  | "menu"
+  | "countdown"
+  | "playing"
+  | "paused"
+  | "crashing"
+  | "racefinish"
+  | "busted"
+  | "gameover";
+
+export type RaceOutcome = "none" | "win" | "lose_finish" | "lose_crash";
+
+export interface RivalMarkerScreenPos {
+  visible: boolean;
+  x: number;
+  y: number;
+  distanceM: number;
+}
 
 export type BodyColorId =
   | "original"
@@ -60,8 +79,15 @@ export interface CarTuningConfig {
   exhaustLevel: UpgradeLevel;
 }
 
+export interface CarPlateConfig {
+  enabled: boolean; // default: true
+  region: string; // left box, up to 2 chars (e.g. "01", default "01")
+  text: string; // center box, up to 8 chars (any A-Z, 0-9, spaces, e.g. "A 123 NN", "777 AAA")
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
+  mode: GameMode;
   weather: WeatherMode;
   selectedCarId: PlayerCarId;
   speedKmh: number;
@@ -80,6 +106,25 @@ export interface HudSnapshot {
   modelsReady: boolean;
   loadError: string | null;
   fps: number;
+  // Race Mode (1 vs 1) fields
+  raceWins: number;
+  countdownValue: number; // 3, 2, 1, or 0 for "KETDIK!", -1 when hidden
+  raceDistanceTotal: number;
+  rivalDistanceM: number;
+  raceGapM: number; // player - rival (+ ahead, - behind)
+  raceRank: 1 | 2;
+  raceTimeSec: number;
+  raceTopSpeedKmh: number;
+  raceOutcome: RaceOutcome;
+  rivalMarker: RivalMarkerScreenPos;
+  // Police Chase Mode ("POLITSIYADAN QOCHISH") fields
+  policeBestDistanceM: number;
+  policeGapM: number; // distance from police car to player (smaller = closer danger)
+  bustedProgress: number; // 0..100
+  policeWarningText: string | null;
+  policeTimeSec: number;
+  policeIsNewRecord: boolean;
+  policeBustedOverlayReady: boolean;
 }
 
 export interface NearMissPopup {

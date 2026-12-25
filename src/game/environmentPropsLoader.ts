@@ -358,6 +358,125 @@ function getLogicalPartName(mesh: THREE.Object3D): string {
   return selfName;
 }
 
+export interface PoliceOfficerInstance {
+  root: THREE.Group;
+  model: THREE.Object3D;
+  mixer: THREE.AnimationMixer;
+  action: THREE.AnimationAction | null;
+  setWalking: (walking: boolean) => void;
+  dispose: () => void;
+}
+
+/**
+ * Create a YPX Police Officer instance reusing the preloaded /models/pedestrian.glb skeleton.
+ * Dressed in dark navy/blue uniform shirt, dark trousers, black boots, and high-visibility yellow accent.
+ */
+export function createPoliceOfficerInstance(
+  template: PedestrianTemplate
+): PoliceOfficerInstance {
+  const model = SkeletonUtils.clone(template.scene);
+  const clonedMaterials: THREE.Material[] = [];
+
+  model.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+
+    const partName = getLogicalPartName(mesh);
+
+    const cloneAndStyle = (origMat: THREE.Material): THREE.Material => {
+      const mat = origMat.clone();
+      clonedMaterials.push(mat);
+
+      if (mat instanceof THREE.MeshStandardMaterial) {
+        const matName = mat.name || "";
+        mat.metalness = 0.08;
+        mat.roughness = 0.82;
+
+        if (partName === "Casual_Body" && matName === "Purple") {
+          // Crisp dark YPX police uniform shirt
+          mat.color.setHex(0x1e3a8a);
+          mat.roughness = 0.76;
+        } else if (partName === "Casual_Legs" && matName === "LightBlue") {
+          // Dark navy/slate police trousers
+          mat.color.setHex(0x0f172a);
+        } else if (partName === "Casual_Feet" && matName === "White") {
+          // Black polished duty boots
+          mat.color.setHex(0x111827);
+          mat.roughness = 0.42;
+        } else if (partName === "Casual_Feet" && matName === "Purple") {
+          // Tasteful high-visibility yellow YPX accent stripe
+          mat.color.setHex(0xeab308);
+          mat.emissive.setHex(0x422f00);
+          mat.emissiveIntensity = 0.3;
+        } else if (partName === "Casual_Head" && matName === "Hair") {
+          mat.color.setHex(0x1c1917);
+        }
+        mat.needsUpdate = true;
+      }
+      return mat;
+    };
+
+    if (Array.isArray(mesh.material)) {
+      mesh.material = mesh.material.map(cloneAndStyle);
+    } else if (mesh.material) {
+      mesh.material = cloneAndStyle(mesh.material);
+    }
+  });
+
+  const root = new THREE.Group();
+  root.name = "PoliceOfficerRoot";
+  root.add(model);
+
+  model.updateMatrixWorld(true);
+  const rawBox = new THREE.Box3().setFromObject(model);
+  const rawSize = rawBox.getSize(new THREE.Vector3());
+  const scale = 1.82 / Math.max(rawSize.y, 0.001);
+  model.scale.setScalar(scale);
+  model.updateMatrixWorld(true);
+
+  const scaledBox = new THREE.Box3().setFromObject(model);
+  const center = scaledBox.getCenter(new THREE.Vector3());
+  model.position.x -= center.x;
+  model.position.z -= center.z;
+  model.position.y -= scaledBox.min.y;
+  model.updateMatrixWorld(true);
+
+  const mixer = new THREE.AnimationMixer(model);
+  let action: THREE.AnimationAction | null = null;
+  if (template.walkClip) {
+    action = mixer.clipAction(template.walkClip);
+    action.setLoop(THREE.LoopRepeat, Infinity);
+    action.timeScale = 1.05;
+    action.play();
+  }
+
+  let isWalking = true;
+  const setWalking = (walking: boolean) => {
+    if (isWalking === walking) return;
+    isWalking = walking;
+    if (!action) return;
+    if (walking) {
+      action.paused = false;
+      action.timeScale = 1.05;
+    } else {
+      action.paused = true;
+      mixer.setTime(0);
+    }
+  };
+
+  const dispose = () => {
+    mixer.stopAllAction();
+    mixer.uncacheRoot(model);
+    clonedMaterials.forEach((m) => m.dispose());
+    clonedMaterials.length = 0;
+  };
+
+  return { root, model, mixer, action, setWalking, dispose };
+}
+
 /**
  * Create an independently rigged, animated walking pedestrian clone using SkeletonUtils.clone.
  * Clones materials per instance and applies vibrant, matte clothing palettes strictly by mesh + material name.

@@ -1,3 +1,4 @@
+import { POLICE_BUSTED_CLIP, POLICE_WARNING_CLIPS } from "./constants";
 import { EXHAUST_UPGRADES } from "./tuning";
 import { UpgradeLevel } from "./types";
 
@@ -28,6 +29,23 @@ export class RacingAudio {
   private hornStartedAt = 0;
   private lastHornStopAt = 0;
   private hornStopTimer: number | null = null;
+
+  // Police bi-bu-bi-bu siren nodes
+  private sirenOsc: OscillatorNode | null = null;
+  private sirenSubOsc: OscillatorNode | null = null;
+  private sirenGain: GainNode | null = null;
+  private sirenFilter: BiquadFilterNode | null = null;
+  private sirenActive = false;
+  private sirenPhase = 0;
+  private sirenLastTick = 0;
+
+  // Real native Uzbek YPX voice clip buffers & megaphone playback state
+  private policeVoiceRawBuffers = new Map<string, ArrayBuffer>();
+  private policeVoiceBuffers = new Map<string, AudioBuffer>();
+  private policeVoicePreloadStarted = false;
+  private policeVoiceSource: AudioBufferSourceNode | null = null;
+  private policeVoicePlaying = false;
+  private policeVoiceEndTimer: number | null = null;
 
   private makeDistortionCurve(amount: number): Float32Array<ArrayBuffer> {
     const samples = 256;
@@ -149,7 +167,9 @@ export class RacingAudio {
     this.muted = muted;
     if (muted && this.ctx) {
       this.engineGain?.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
+      this.sirenGain?.gain.setTargetAtTime(0, this.ctx.currentTime, 0.04);
       if (this.hornActive) this.forceStopHorn();
+      this.cancelPoliceWarning();
     }
   }
 
@@ -595,7 +615,434 @@ export class RacingAudio {
     ring.stop(now + 0.18);
   }
 
+  /** Race countdown beep: crisp lower tone for 3/2/1, bright high chord on KETDIK! */
+  public playCountdownBeep(isGo: boolean): void {
+    this.unlock();
+    if (this.muted || !this.ctx) return;
+    if (this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
+    const now = this.ctx.currentTime;
+
+    if (isGo) {
+      const freqs = [880, 1318.5];
+      freqs.forEach((f, idx) => {
+        if (!this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = idx === 0 ? "triangle" : "sine";
+        osc.frequency.setValueAtTime(f, now);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(idx === 0 ? 0.14 : 0.08, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.44);
+      });
+    } else {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(440, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.11, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.21);
+    }
+  }
+
+  /** Bright celebratory ascending chime on winning a 1 vs 1 race */
+  public playVictoryChime(): void {
+    this.unlock();
+    if (this.muted || !this.ctx) return;
+    if (this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
+    const now = this.ctx.currentTime;
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((freq, i) => {
+      if (!this.ctx) return;
+      const t = now + i * 0.095;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.12, t + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.48);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.5);
+    });
+  }
+
+  /** Subtle descending tone when rival crosses finish line first */
+  public playDefeatTone(): void {
+    this.unlock();
+    if (this.muted || !this.ctx) return;
+    if (this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
+    const now = this.ctx.currentTime;
+    const notes = [392, 311.13];
+    notes.forEach((freq, i) => {
+      if (!this.ctx) return;
+      const t = now + i * 0.16;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.1, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
+  }
+
+  /** Crisp brief metallic bump when rubbing doors with the rival car */
+  public playBumpSpark(): void {
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const len = Math.floor(this.ctx.sampleRate * 0.11);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.22));
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.setValueAtTime(1180, now);
+    filter.frequency.exponentialRampToValueAtTime(420, now + 0.1);
+    filter.Q.value = 2.4;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.ctx.destination);
+    src.start(now);
+
+    const thump = this.ctx.createOscillator();
+    const thumpGain = this.ctx.createGain();
+    thump.type = "triangle";
+    thump.frequency.setValueAtTime(165, now);
+    thump.frequency.exponentialRampToValueAtTime(68, now + 0.09);
+    thumpGain.gain.setValueAtTime(0.14, now);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    thump.connect(thumpGain);
+    thumpGain.connect(this.ctx.destination);
+    thump.start(now);
+    thump.stop(now + 0.11);
+  }
+
+  /** Starts the rhythmic dual-tone YPX "bi-bu, bi-bu" police siren */
+  public startPoliceSiren(): void {
+    if (this.sirenActive) return;
+    this.unlock();
+    this.sirenActive = true;
+    this.sirenPhase = 0;
+    this.sirenLastTick = performance.now();
+
+    if (!this.ctx) return;
+    if (this.ctx.state === "suspended" && !this.muted) {
+      this.ctx.resume().catch(() => {});
+    }
+
+    const now = this.ctx.currentTime;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.setValueAtTime(1060, now);
+    filter.Q.setValueAtTime(1.35, now);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+
+    const osc = this.ctx.createOscillator();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(660, now);
+
+    const subOsc = this.ctx.createOscillator();
+    subOsc.type = "triangle";
+    subOsc.frequency.setValueAtTime(330, now);
+    const subGain = this.ctx.createGain();
+    subGain.gain.value = 0.35;
+
+    osc.connect(filter);
+    subOsc.connect(subGain);
+    subGain.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.ctx.destination);
+
+    osc.start(now);
+    subOsc.start(now);
+
+    this.sirenOsc = osc;
+    this.sirenSubOsc = subOsc;
+    this.sirenFilter = filter;
+    this.sirenGain = gain;
+  }
+
+  /** Updates siren pitch ("bi-bu, bi-bu" hi-lo pattern) and distance-scaled volume */
+  public updatePoliceSiren(distanceM: number, active: boolean, idleMode = false): void {
+    if (!this.sirenActive || !this.ctx || !this.sirenGain || !this.sirenOsc || !this.sirenSubOsc || !this.sirenFilter) {
+      return;
+    }
+    const nowMs = performance.now();
+    const dt = Math.min(0.1, Math.max(0, (nowMs - this.sirenLastTick) / 1000));
+    this.sirenLastTick = nowMs;
+    const now = this.ctx.currentTime;
+
+    if (!active || this.muted) {
+      this.sirenGain.gain.setTargetAtTime(0.0001, now, 0.08);
+      return;
+    }
+
+    // Authentic hi-lo "bi-bu, bi-bu" cycle (~1.8 Hz full pair)
+    this.sirenPhase += dt * (idleMode ? 1.55 : 2.15);
+    const highTone = Math.sin(this.sirenPhase * Math.PI * 2) >= 0;
+    const targetFreq = highTone ? 880 : 660;
+    const smoothRate = 0.032; // snappy glide without harsh click
+    this.sirenOsc.frequency.setTargetAtTime(targetFreq, now, smoothRate);
+    this.sirenSubOsc.frequency.setTargetAtTime(targetFreq * 0.5, now, smoothRate);
+    this.sirenFilter.frequency.setTargetAtTime(highTone ? 1180 : 920, now, smoothRate);
+
+    // Distance attenuation: loud when close on bumper, softer when far behind
+    // Auto-duck siren down to ~27% while Uzbek police megaphone voice is speaking!
+    const closeness = Math.max(0.18, Math.min(1, 1 - (distanceM - 8) / 72));
+    const duckFactor = this.policeVoicePlaying ? 0.27 : 1.0;
+    const targetVol = (idleMode ? 0.028 : 0.068 * closeness) * duckFactor;
+    this.sirenGain.gain.setTargetAtTime(targetVol, now, this.policeVoicePlaying ? 0.06 : 0.14);
+  }
+
+  public stopPoliceSiren(): void {
+    this.sirenActive = false;
+    const ctx = this.ctx;
+    const osc = this.sirenOsc;
+    const subOsc = this.sirenSubOsc;
+    const gain = this.sirenGain;
+    this.sirenOsc = null;
+    this.sirenSubOsc = null;
+    this.sirenGain = null;
+    this.sirenFilter = null;
+    if (!ctx || !gain || !osc || !subOsc) return;
+    try {
+      const now = ctx.currentTime;
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(0.0001, now, 0.04);
+      osc.stop(now + 0.12);
+      subOsc.stop(now + 0.12);
+    } catch {
+      // already stopped
+    }
+  }
+
+  /** Preload & decode all 4 native Uzbek YPX MP3 voice clips (safe & offline-ready in public/audio/) */
+  public preloadPoliceVoiceClips(): void {
+    if (typeof window === "undefined") return;
+    const urls = [...POLICE_WARNING_CLIPS.map((c) => c.url), POLICE_BUSTED_CLIP.url];
+
+    // If raw buffers were already fetched before AudioContext unlocked, decode them now
+    if (this.ctx) {
+      for (const url of urls) {
+        if (!this.policeVoiceBuffers.has(url) && this.policeVoiceRawBuffers.has(url)) {
+          this.decodeRawVoiceClip(url, this.policeVoiceRawBuffers.get(url)!);
+        }
+      }
+    }
+
+    if (this.policeVoicePreloadStarted) return;
+    this.policeVoicePreloadStarted = true;
+
+    for (const url of urls) {
+      fetch(url)
+        .then((res) => (res.ok ? res.arrayBuffer() : null))
+        .then((buf) => {
+          if (!buf) return;
+          this.policeVoiceRawBuffers.set(url, buf);
+          this.decodeRawVoiceClip(url, buf);
+        })
+        .catch(() => {
+          // Graceful no-op; radio click + subtitle still work offline
+        });
+    }
+  }
+
+  private decodeRawVoiceClip(url: string, raw: ArrayBuffer): void {
+    if (!this.ctx || this.policeVoiceBuffers.has(url)) return;
+    try {
+      const copy = raw.slice(0);
+      this.ctx.decodeAudioData(
+        copy,
+        (decoded) => {
+          this.policeVoiceBuffers.set(url, decoded);
+        },
+        () => {
+          // ignore decode error cleanly
+        }
+      );
+    } catch {
+      // ignore decode error cleanly
+    }
+  }
+
+  /** Plays a crisp police radio squelch/mic-click burst (~90ms start or ~55ms end) */
+  private playRadioClick(startTime: number, duration = 0.09, volume = 0.085): void {
+    if (!this.ctx || this.muted) return;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * duration));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.48));
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(1950, startTime);
+    bp.Q.value = 1.9;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(volume, startTime);
+    g.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.ctx.destination);
+    src.start(startTime);
+
+    const chirp = this.ctx.createOscillator();
+    const cg = this.ctx.createGain();
+    chirp.type = "sine";
+    chirp.frequency.setValueAtTime(duration > 0.07 ? 1520 : 1180, startTime);
+    chirp.frequency.exponentialRampToValueAtTime(duration > 0.07 ? 1140 : 920, startTime + 0.055);
+    cg.gain.setValueAtTime(volume * 0.55, startTime);
+    cg.gain.exponentialRampToValueAtTime(0.001, startTime + 0.065);
+    chirp.connect(cg);
+    cg.connect(this.ctx.destination);
+    chirp.start(startTime);
+    chirp.stop(startTime + 0.07);
+  }
+
+  /** Plays a decoded Uzbek voice AudioBuffer through a realistic YPX megaphone/radio filter chain */
+  private playPoliceClip(url: string): void {
+    this.unlock();
+    this.preloadPoliceVoiceClips();
+    this.cancelPoliceWarning();
+    if (this.muted || !this.ctx) return;
+    if (this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
+
+    const now = this.ctx.currentTime;
+    // Start squelch / mic-click
+    this.playRadioClick(now, 0.09, 0.09);
+
+    const buffer = this.policeVoiceBuffers.get(url);
+    if (!buffer) {
+      // Never fall back to garbled non-Uzbek speechSynthesis; radio click + HUD subtitle only
+      return;
+    }
+
+    // Authentic, super-intelligible YPX patrol car megaphone filter chain
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.setValueAtTime(320, now);
+    hp.Q.setValueAtTime(0.7, now);
+
+    const peak = this.ctx.createBiquadFilter();
+    peak.type = "peaking";
+    peak.frequency.setValueAtTime(2000, now);
+    peak.Q.setValueAtTime(1.25, now);
+    peak.gain.setValueAtTime(4.5, now);
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(4200, now);
+    lp.Q.setValueAtTime(0.7, now);
+
+    const comp = this.ctx.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-20, now);
+    comp.knee.setValueAtTime(12, now);
+    comp.ratio.setValueAtTime(6, now);
+    comp.attack.setValueAtTime(0.005, now);
+    comp.release.setValueAtTime(0.14, now);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(1.18, now);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(hp);
+    hp.connect(peak);
+    peak.connect(lp);
+    lp.connect(comp);
+    comp.connect(gain);
+    gain.connect(this.ctx.destination);
+
+    this.policeVoiceSource = src;
+    this.policeVoicePlaying = true;
+
+    const voiceStart = now + 0.075;
+    src.start(voiceStart);
+
+    // Clear ducking & play subtle closing mic-click right after voice finishes
+    const totalMs = Math.ceil((buffer.duration + 0.1) * 1000);
+    src.onended = () => {
+      if (this.policeVoiceSource === src) {
+        this.policeVoiceSource = null;
+        this.policeVoicePlaying = false;
+      }
+    };
+    this.policeVoiceEndTimer = window.setTimeout(() => {
+      this.policeVoiceEndTimer = null;
+      if (this.ctx && !this.muted) {
+        this.playRadioClick(this.ctx.currentTime, 0.055, 0.05);
+      }
+      this.policeVoicePlaying = false;
+    }, totalMs);
+  }
+
+  /** Plays warning clip 1–3 via YPX megaphone filter & returns the exact matching Uzbek subtitle */
+  public playPoliceWarning(index = 0): string {
+    const clip = POLICE_WARNING_CLIPS[Math.abs(index) % POLICE_WARNING_CLIPS.length];
+    this.playPoliceClip(clip.url);
+    return clip.text;
+  }
+
+  /** Plays the native Uzbek arrest line & returns its exact subtitle */
+  public playPoliceBusted(): string {
+    this.playPoliceClip(POLICE_BUSTED_CLIP.url);
+    return POLICE_BUSTED_CLIP.text;
+  }
+
+  public cancelPoliceWarning(): void {
+    if (this.policeVoiceEndTimer !== null) {
+      window.clearTimeout(this.policeVoiceEndTimer);
+      this.policeVoiceEndTimer = null;
+    }
+    this.policeVoicePlaying = false;
+    if (this.policeVoiceSource) {
+      try {
+        this.policeVoiceSource.onended = null;
+        this.policeVoiceSource.stop();
+      } catch {
+        // already stopped
+      }
+      this.policeVoiceSource = null;
+    }
+  }
+
   public dispose(): void {
+    this.stopPoliceSiren();
+    this.cancelPoliceWarning();
     this.forceStopHorn();
     try {
       this.engineOsc?.stop();

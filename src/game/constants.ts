@@ -1,4 +1,11 @@
-import { GraphicsPreset, GraphicsSettings, PlayerCarConfig, PlayerCarId, WeatherMode } from "./types";
+import {
+  CarPlateConfig,
+  GraphicsPreset,
+  GraphicsSettings,
+  PlayerCarConfig,
+  PlayerCarId,
+  WeatherMode,
+} from "./types";
 
 export const LANE_WIDTH = 3.6;
 export const NUM_LANES = 4;
@@ -43,6 +50,26 @@ export const TRAFFIC_MAX_SPEED = 32;
 export const TRAFFIC_SPAWN_MIN_Z = -190;
 export const TRAFFIC_SPAWN_MAX_Z = -340;
 export const TRAFFIC_DESPAWN_Z = 35;
+
+// Sparse AI semi-truck ("Fura") config
+export const TRUCK_MODEL_PATH = "/models/truck.glb";
+export const TRUCK_YAW_OFFSET = Math.PI; // cab faces -Z forward, cargo trailer trails toward +Z
+export const TRUCK_TARGET_LENGTH = 10.5;
+export const TRUCK_MAX_WIDTH = 2.68; // fits cleanly inside 3.6m lane with comfortable side clearance
+export const MAX_ACTIVE_TRUCKS = 2;
+export const TRUCK_SPAWN_CHANCE = 0.16;
+export const TRUCK_SPEED_MULTIPLIER = 0.75; // ~75% of regular traffic car speed
+
+// Clean, realistic semi-truck paint palette (cloned per instance on truck_base_colour)
+export const TRUCK_COLORS: readonly number[] = [
+  0xe8ecf0, // White
+  0xbfc7d1, // Silver
+  0x233b5d, // Navy
+  0x7f2222, // Dark Red
+  0x475569, // Slate
+  0x244d38, // Forest Green
+  0xc7921e, // Warm Yellow
+];
 
 // Vibrant colors for traffic GTR cloning (chasis & chasis_NONE)
 export const TRAFFIC_COLORS: readonly number[] = [
@@ -191,9 +218,193 @@ export const WEATHER_CONFIGS: Record<WeatherMode, WeatherConfig> = {
 };
 
 export const BEST_SCORE_KEY = "racinggoo_best_score_v1";
+export const RACE_WINS_KEY = "racinggoo_race_wins_v1";
+export const POLICE_BEST_DIST_KEY = "racinggoo_police_best_dist_v1";
 export const SELECTED_CAR_KEY = "racinggoo_selected_car_v1";
 export const AUTO_GAS_KEY = "racinggoo_auto_gas_v2";
 export const GRAPHICS_SETTINGS_KEY = "racinggoo_graphics_v1";
+export const PLATE_STORAGE_KEY = "racinggoo_plate_v1";
+
+// Police Chase Mode ("POLITSIYADAN QOCHISH") constants
+export const POLICE_TARGET_LENGTH = 4.6;
+export const POLICE_PLATE_CONFIG: CarPlateConfig = {
+  enabled: true,
+  region: "01",
+  text: "777 YPX",
+};
+export const POLICE_WARNING_CLIPS: readonly { id: number; url: string; text: string }[] = [
+  {
+    id: 1,
+    url: "/audio/police_warn_1.mp3",
+    text: "Hurmatli haydovchi! Mashinani chetga oling!",
+  },
+  {
+    id: 2,
+    url: "/audio/police_warn_2.mp3",
+    text: "Diqqat! Yo'l patrul xizmati talab qilmoqda, darhol to'xtang!",
+  },
+  {
+    id: 3,
+    url: "/audio/police_warn_3.mp3",
+    text: "Tezlikni pasaytiring va o'ng tomonga to'xtang!",
+  },
+];
+
+export const POLICE_BUSTED_CLIP = {
+  url: "/audio/police_busted.mp3",
+  text: "Siz qo'lga tushdingiz! Hujjatlaringizni ko'rsating.",
+} as const;
+
+export const POLICE_WARNING_LINES: readonly string[] = POLICE_WARNING_CLIPS.map((c) => c.text);
+export const POLICE_ARREST_CAPTION = POLICE_BUSTED_CLIP.text;
+
+// 1 vs 1 Race Mode ("POYGA") constants
+export const RACE_DISTANCE_M = 2500;
+export const PLAYER_RACE_START_LANE = 1; // left-center lane (-1.8)
+export const RIVAL_RACE_START_LANE = 2; // right-center lane (+1.8)
+export const RACE_TRAFFIC_CLEAR_AHEAD = 115;
+
+export const RIVAL_PLATE_CONFIG: CarPlateConfig = {
+  enabled: true,
+  region: "01",
+  text: "R 777 GG",
+};
+
+export interface RivalPaintOption {
+  name: string;
+  hex: number;
+  metalness: number;
+  roughness: number;
+  envMapIntensity: number;
+  brightness: number;
+  wheelHex: number;
+  wheelMetalness: number;
+  wheelRoughness: number;
+}
+
+export const RIVAL_PAINT_PALETTE: readonly RivalPaintOption[] = [
+  {
+    name: "Electric Crimson",
+    hex: 0xe11d48,
+    metalness: 0.68,
+    roughness: 0.18,
+    envMapIntensity: 1.65,
+    brightness: 1.06,
+    wheelHex: 0x16181d, // matte black
+    wheelMetalness: 0.52,
+    wheelRoughness: 0.36,
+  },
+  {
+    name: "Cyber Cyan",
+    hex: 0x06b6d4,
+    metalness: 0.72,
+    roughness: 0.17,
+    envMapIntensity: 1.68,
+    brightness: 1.08,
+    wheelHex: 0x16181d, // matte black
+    wheelMetalness: 0.52,
+    wheelRoughness: 0.36,
+  },
+  {
+    name: "Neon Acid Green",
+    hex: 0x84cc16,
+    metalness: 0.64,
+    roughness: 0.19,
+    envMapIntensity: 1.58,
+    brightness: 1.08,
+    wheelHex: 0x18181b, // matte black
+    wheelMetalness: 0.52,
+    wheelRoughness: 0.36,
+  },
+  {
+    name: "Vivid Violet",
+    hex: 0x9333ea,
+    metalness: 0.74,
+    roughness: 0.18,
+    envMapIntensity: 1.65,
+    brightness: 1.08,
+    wheelHex: 0xdfac24, // forged gold
+    wheelMetalness: 0.9,
+    wheelRoughness: 0.2,
+  },
+  {
+    name: "Solar Orange",
+    hex: 0xf97316,
+    metalness: 0.66,
+    roughness: 0.18,
+    envMapIntensity: 1.58,
+    brightness: 1.08,
+    wheelHex: 0x16181d, // matte black
+    wheelMetalness: 0.52,
+    wheelRoughness: 0.36,
+  },
+  {
+    name: "Pearl White",
+    hex: 0xf8fafc,
+    metalness: 0.38,
+    roughness: 0.16,
+    envMapIntensity: 1.55,
+    brightness: 1.05,
+    wheelHex: 0xdfac24, // forged gold
+    wheelMetalness: 0.9,
+    wheelRoughness: 0.2,
+  },
+];
+
+function colorDistanceSq(hexA: number, hexB: number): number {
+  const dr = ((hexA >> 16) & 0xff) - ((hexB >> 16) & 0xff);
+  const dg = ((hexA >> 8) & 0xff) - ((hexB >> 8) & 0xff);
+  const db = (hexA & 0xff) - (hexB & 0xff);
+  // Perceptual RGB weighting
+  return dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11;
+}
+
+/**
+ * Picks a vibrant Rival Lamborghini paint strictly contrasting with the player's current car paint.
+ */
+export function pickContrastingRivalPaint(playerColorHex: number): RivalPaintOption {
+  const ranked = RIVAL_PAINT_PALETTE.map((opt) => ({
+    opt,
+    dist: colorDistanceSq(opt.hex, playerColorHex),
+  })).sort((a, b) => b.dist - a.dist);
+
+  // Exclude the closest match (and any very similar paint), then choose from top contrasting options
+  const candidates = ranked.filter((item) => item.dist > 5500);
+  const pool = candidates.length >= 2 ? candidates.slice(0, Math.min(4, candidates.length)) : ranked.slice(0, 3);
+  return pool[Math.floor(Math.random() * pool.length)].opt;
+}
+
+export const DEFAULT_PLATE_CONFIG: CarPlateConfig = {
+  enabled: true,
+  region: "01",
+  text: "777 AAA",
+};
+
+export interface PlateMountTransform {
+  position: [number, number, number];
+  rotationX: number;
+  scale?: number;
+}
+
+export interface CarPlateMounts {
+  rear: PlateMountTransform;
+}
+
+/**
+ * Flush rear bumper mount coordinates in normalized car-local space
+ * (-Z forward, +Z rear, +Y up, length = 4.5m). Measured via raycast on each GLB.
+ */
+export const CAR_PLATE_MOUNTS: Record<PlayerCarId, CarPlateMounts> = {
+  lambo: {
+    rear: { position: [0, 0.69, 2.174], rotationX: 0, scale: 0.96 },
+  },
+  car2: {
+    rear: { position: [0, 0.49, 2.250], rotationX: 0, scale: 0.96 },
+  },
+  car3: {
+    rear: { position: [0, 0.62, 2.264], rotationX: 0, scale: 1.0 },
+  },
+};
 
 export const GRAPHICS_PRESET_CONFIGS: Record<
   GraphicsPreset,

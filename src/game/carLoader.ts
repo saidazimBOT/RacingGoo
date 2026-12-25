@@ -1,9 +1,24 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { CAR_TARGET_LENGTH, getPlayerCarConfig, TRAFFIC_COLORS } from "./constants";
+import {
+  CAR_TARGET_LENGTH,
+  DEFAULT_PLATE_CONFIG,
+  getPlayerCarConfig,
+  POLICE_PLATE_CONFIG,
+  POLICE_TARGET_LENGTH,
+  RIVAL_PLATE_CONFIG,
+  RivalPaintOption,
+  TRAFFIC_COLORS,
+  TRUCK_COLORS,
+  TRUCK_MAX_WIDTH,
+  TRUCK_MODEL_PATH,
+  TRUCK_TARGET_LENGTH,
+  TRUCK_YAW_OFFSET,
+} from "./constants";
+import { attachLicensePlate, MountedCarPlate } from "./licensePlate";
 import { createSoftGlowTexture } from "./textures";
 import { getBodyColorPreset, getWheelColorPreset } from "./tuning";
-import { BodyColorId, PlayerCarConfig, PlayerCarId, WheelColorId } from "./types";
+import { BodyColorId, CarPlateConfig, PlayerCarConfig, PlayerCarId, WheelColorId } from "./types";
 
 export interface NormalizedPlayerCar {
   id: PlayerCarId;
@@ -18,16 +33,27 @@ export interface NormalizedPlayerCar {
   spinWheels: (dist: number) => void;
   applyBodyColor: (colorId: BodyColorId) => void;
   applyWheelColor: (colorId: WheelColorId) => void;
+  applyPlate: (config: CarPlateConfig) => void;
   dispose: () => void;
 }
 
 export interface NormalizedTrafficCar {
+  kind: "car" | "truck";
   root: THREE.Group;
   wheelSpinPivots: { pivot: THREE.Group; radius: number }[];
+  wheelSpinDir: 1 | -1;
   chassisMaterials: THREE.MeshStandardMaterial[];
   blinkerLeftMat: THREE.MeshStandardMaterial | null;
   blinkerRightMat: THREE.MeshStandardMaterial | null;
+  restBlinkerColor: number;
+  restBlinkerEmissive: number;
+  restBlinkerEmissiveIntensity: number;
+  activeBlinkerColor: number;
+  activeBlinkerEmissive: number;
   size: THREE.Vector3;
+  halfWidth: number;
+  halfLength: number;
+  dispose: () => void;
 }
 
 export interface TrafficTemplate {
@@ -35,11 +61,31 @@ export interface TrafficTemplate {
   wheelNames: string[];
   wheelRadii: Record<string, number>;
   size: THREE.Vector3;
+  halfWidth: number;
+  halfLength: number;
   sharedHeadlightMat: THREE.MeshStandardMaterial;
   sharedTaillightMat: THREE.MeshStandardMaterial;
   sharedGlassMat: THREE.MeshStandardMaterial;
   sharedRimMat: THREE.MeshStandardMaterial;
   sharedTireMat: THREE.MeshStandardMaterial;
+  dispose: () => void;
+}
+
+export interface TruckTemplate {
+  normalizedRoot: THREE.Group;
+  wheelNames: string[];
+  wheelRadii: Record<string, number>;
+  size: THREE.Vector3;
+  halfWidth: number;
+  halfLength: number;
+  sharedHeadlightMat: THREE.MeshStandardMaterial;
+  sharedTaillightMat: THREE.MeshStandardMaterial;
+  sharedWindowsMat: THREE.MeshStandardMaterial;
+  sharedBlackMat: THREE.MeshStandardMaterial;
+  sharedMetalLightMat: THREE.MeshStandardMaterial;
+  sharedMetalDarkMat: THREE.MeshStandardMaterial;
+  sharedTrimMat: THREE.MeshStandardMaterial;
+  dispose: () => void;
 }
 
 const defaultLoader = new GLTFLoader();
@@ -163,14 +209,14 @@ function setupWheelPivotFromMesh(
 
 // Selectively recolor ONLY the yellow/amber body paint on player.glb's diffuse atlas
 // while preserving carbon vents, grilles, taillights, headlights, and the Lamborghini emblem.
-function buildRecoloredBodyTexture(
+function buildRecoloredBodyTextureFromHex(
   sourceTex: THREE.Texture,
-  colorId: BodyColorId
+  hex: number,
+  brightness: number
 ): THREE.CanvasTexture | null {
   const img = sourceTex.image as CanvasImageSource & { width?: number; height?: number };
   if (!img || !img.width || !img.height || typeof document === "undefined") return null;
 
-  const preset = getBodyColorPreset(colorId);
   const maxDim = 1024;
   const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
   const w = Math.max(1, Math.round(img.width * scale));
@@ -186,10 +232,10 @@ function buildRecoloredBodyTexture(
   const imageData = ctx.getImageData(0, 0, w, h);
   const d = imageData.data;
 
-  const targetR = (preset.hex >> 16) & 0xff;
-  const targetG = (preset.hex >> 8) & 0xff;
-  const targetB = preset.hex & 0xff;
-  const bright = preset.brightness;
+  const targetR = (hex >> 16) & 0xff;
+  const targetG = (hex >> 8) & 0xff;
+  const targetB = hex & 0xff;
+  const bright = brightness;
 
   // Keep the small Lamborghini nose bull emblem untouched
   const emblemMinX = w * 0.222;
@@ -257,6 +303,14 @@ function buildRecoloredBodyTexture(
   return tex;
 }
 
+function buildRecoloredBodyTexture(
+  sourceTex: THREE.Texture,
+  colorId: BodyColorId
+): THREE.CanvasTexture | null {
+  const preset = getBodyColorPreset(colorId);
+  return buildRecoloredBodyTextureFromHex(sourceTex, preset.hex, preset.brightness);
+}
+
 // Re-center a multi-mesh wheel group (like traffic.glb Circle/Circle.001/Circle.002/Circle.003)
 function setupWheelPivotFromObject(
   obj: THREE.Object3D,
@@ -296,23 +350,22 @@ function setupWheelPivotFromObject(
   return { pivot, radius: worldRadius };
 }
 
-export async function loadPlayerCar(
-  onProgress?: (pct: number) => void,
-  manager?: THREE.LoadingManager
-): Promise<NormalizedPlayerCar> {
-  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
-  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-    gltfLoader.load(
-      "/models/player.glb",
-      (data) => resolve(data),
-      (evt) => {
-        if (evt.total > 0 && onProgress) onProgress(Math.min(1, evt.loaded / evt.total));
-      },
-      (err) => reject(err)
-    );
-  });
+// Cached raw clone of /models/player.glb so Race Mode spawns a Rival Lamborghini
+// instantly with ZERO extra network downloads!
+let cachedRawLamboScene: THREE.Group | null = null;
 
-  const model = gltf.scene;
+export function disposeCachedRivalTemplate(): void {
+  cachedRawLamboScene = null;
+}
+
+function buildLamboCarFromScene(
+  model: THREE.Group,
+  options?: {
+    isRival?: boolean;
+    initialPlate?: CarPlateConfig;
+    rivalPaint?: RivalPaintOption;
+  }
+): NormalizedPlayerCar {
   const wheelMeshes: { mesh: THREE.Mesh; isFront: boolean }[] = [];
   let bodyMat: THREE.MeshStandardMaterial | null = null;
   let originalBodyMap: THREE.Texture | null = null;
@@ -349,7 +402,7 @@ export async function loadPlayerCar(
       } else if (isWheel && child.material instanceof THREE.MeshStandardMaterial) {
         if (!wheelRimMat || !wheelTireMat) {
           wheelRimMat = child.material.clone();
-          wheelRimMat.name = "Aventador_Wheel_Rim";
+          wheelRimMat.name = options?.isRival ? "Rival_Wheel_Rim" : "Aventador_Wheel_Rim";
           wheelRimMat.metalness = 0.68;
           wheelRimMat.roughness = 0.28;
           wheelRimMat.envMapIntensity = 1.4;
@@ -358,7 +411,7 @@ export async function loadPlayerCar(
           originalWheelMetalRoughMap = wheelRimMat.metalnessMap ?? wheelRimMat.roughnessMap ?? null;
 
           wheelTireMat = child.material.clone();
-          wheelTireMat.name = "Aventador_Wheel_Tire";
+          wheelTireMat.name = options?.isRival ? "Rival_Wheel_Tire" : "Aventador_Wheel_Tire";
           wheelTireMat.metalness = 0.08;
           wheelTireMat.roughness = 0.88;
           wheelTireMat.envMapIntensity = 0.45;
@@ -406,6 +459,7 @@ export async function loadPlayerCar(
 
   // Cache recolored body textures so switching swatches is instantaneous
   const bodyTexCache = new Map<BodyColorId, THREE.CanvasTexture>();
+  let rivalCustomTex: THREE.CanvasTexture | null = null;
 
   const applyBodyColor = (colorId: BodyColorId): void => {
     if (!bodyMat) return;
@@ -431,7 +485,6 @@ export async function loadPlayerCar(
         bodyMat.map = null;
         bodyMat.color.setHex(preset.hex);
       }
-      // Clear texture-baked metallic/roughness so matte black & pearl white read accurately
       bodyMat.metalnessMap = null;
       bodyMat.roughnessMap = null;
     }
@@ -450,7 +503,6 @@ export async function loadPlayerCar(
       wheelRimMat.metalnessMap = originalWheelMetalRoughMap;
       wheelRimMat.roughnessMap = originalWheelMetalRoughMap;
     } else {
-      // Remove dark atlas map on rim geometry so forged gold, chrome, red, blue & white gleam cleanly
       wheelRimMat.map = null;
       wheelRimMat.metalnessMap = null;
       wheelRimMat.roughnessMap = null;
@@ -462,11 +514,50 @@ export async function loadPlayerCar(
     wheelRimMat.needsUpdate = true;
   };
 
+  // Apply custom rival contrasting paint & rim styling if spawning as AI rival
+  if (options?.rivalPaint) {
+    const paint = options.rivalPaint;
+    if (bodyMat) {
+      const bm = bodyMat as THREE.MeshStandardMaterial;
+      if (originalBodyMap) {
+        const built = buildRecoloredBodyTextureFromHex(originalBodyMap, paint.hex, paint.brightness);
+        if (built) {
+          rivalCustomTex = built;
+          bm.map = built;
+          bm.color.setHex(0xffffff);
+        } else {
+          bm.map = null;
+          bm.color.setHex(paint.hex);
+        }
+      } else {
+        bm.map = null;
+        bm.color.setHex(paint.hex);
+      }
+      bm.metalnessMap = null;
+      bm.roughnessMap = null;
+      bm.metalness = paint.metalness;
+      bm.roughness = paint.roughness;
+      bm.envMapIntensity = paint.envMapIntensity;
+      bm.needsUpdate = true;
+    }
+    if (wheelRimMat) {
+      const wm = wheelRimMat as THREE.MeshStandardMaterial;
+      wm.map = null;
+      wm.metalnessMap = null;
+      wm.roughnessMap = null;
+      wm.color.setHex(paint.wheelHex);
+      wm.metalness = paint.wheelMetalness;
+      wm.roughness = paint.wheelRoughness;
+      wm.envMapIntensity = paint.wheelMetalness > 0.75 ? 1.75 : 1.15;
+      wm.needsUpdate = true;
+    }
+  }
+
   // Build hierarchical root -> bodyTilt -> wrapper so steering tilts/rolls car cleanly
   const root = new THREE.Group();
-  root.name = "PlayerCarRoot";
+  root.name = options?.isRival ? "RivalCarRoot" : "PlayerCarRoot";
   const bodyTilt = new THREE.Group();
-  bodyTilt.name = "PlayerCarTilt";
+  bodyTilt.name = options?.isRival ? "RivalCarTilt" : "PlayerCarTilt";
   bodyTilt.add(wrapper);
   root.add(bodyTilt);
 
@@ -485,23 +576,23 @@ export async function loadPlayerCar(
   contactShadow.position.set(0, 0.02, 0);
   root.add(contactShadow);
 
-  // Invisible SpotLights only to illuminate the road ahead in Rainy/Snowy weather
-  // (zero visible placeholder meshes attached to the car; the GLB has its own lights)
+  // Invisible SpotLights only on the player car (saves light slots on mobile for the rival)
   const headlightSpots: THREE.SpotLight[] = [];
-  const frontZ = -size.z * 0.47;
-  const hlY = size.y * 0.56;
-  const hlX = size.x * 0.34;
-
-  for (const side of [-1, 1]) {
-    const spot = new THREE.SpotLight(0xedf6ff, 0, 52, Math.PI * 0.21, 0.58, 1.25);
-    spot.position.set(side * hlX, hlY + 0.12, frontZ - 0.1);
-    spot.target.position.set(side * hlX * 0.9, 0.0, frontZ - 28);
-    bodyTilt.add(spot);
-    bodyTilt.add(spot.target);
-    headlightSpots.push(spot);
+  if (!options?.isRival) {
+    const frontZ = -size.z * 0.47;
+    const hlY = size.y * 0.56;
+    const hlX = size.x * 0.34;
+    for (const side of [-1, 1]) {
+      const spot = new THREE.SpotLight(0xedf6ff, 0, 52, Math.PI * 0.21, 0.58, 1.25);
+      spot.position.set(side * hlX, hlY + 0.12, frontZ - 0.1);
+      spot.target.position.set(side * hlX * 0.9, 0.0, frontZ - 28);
+      bodyTilt.add(spot);
+      bodyTilt.add(spot.target);
+      headlightSpots.push(spot);
+    }
   }
 
-  // Dual electric-blue Nitro exhaust flames
+  // Dual electric-blue Nitro exhaust flames (also powers rival surge bursts!)
   const nitroFlames = new THREE.Group();
   nitroFlames.visible = false;
   const flameOuterGeo = new THREE.ConeGeometry(0.14, 1.35, 10);
@@ -509,14 +600,14 @@ export async function loadPlayerCar(
   const flameInnerGeo = new THREE.ConeGeometry(0.08, 0.9, 8);
   flameInnerGeo.rotateX(Math.PI / 2);
   const flameOuterMat = new THREE.MeshBasicMaterial({
-    color: 0x0ea5e9,
+    color: options?.isRival ? 0xf97316 : 0x0ea5e9,
     transparent: true,
     opacity: 0.85,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
   const flameInnerMat = new THREE.MeshBasicMaterial({
-    color: 0xe0f2fe,
+    color: options?.isRival ? 0xffedd5 : 0xe0f2fe,
     transparent: true,
     opacity: 0.95,
     blending: THREE.AdditiveBlending,
@@ -568,9 +659,22 @@ export async function loadPlayerCar(
   }
   bodyTilt.add(revFlames);
 
+  // Mount authentic rear (+Z facing) Uzbekistan 3D license plate onto bodyTilt
+  const plate: MountedCarPlate = attachLicensePlate(
+    bodyTilt,
+    "lambo",
+    options?.initialPlate ?? DEFAULT_PLATE_CONFIG
+  );
+  const applyPlate = (config: CarPlateConfig): void => {
+    plate.update(config);
+  };
+
   const dispose = () => {
+    plate.dispose();
     bodyTexCache.forEach((t) => t.dispose());
     bodyTexCache.clear();
+    rivalCustomTex?.dispose();
+    rivalCustomTex = null;
     bodyMat?.dispose();
     wheelRimMat?.dispose();
     wheelTireMat?.dispose();
@@ -607,8 +711,49 @@ export async function loadPlayerCar(
     spinWheels,
     applyBodyColor,
     applyWheelColor,
+    applyPlate,
     dispose,
   };
+}
+
+export async function loadPlayerCar(
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
+): Promise<NormalizedPlayerCar> {
+  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    gltfLoader.load(
+      "/models/player.glb",
+      (data) => resolve(data),
+      (evt) => {
+        if (evt.total > 0 && onProgress) onProgress(Math.min(1, evt.loaded / evt.total));
+      },
+      (err) => reject(err)
+    );
+  });
+
+  // Cache pristine unmutated clone for Rival Lamborghini in Race Mode (zero extra network downloads!)
+  if (!cachedRawLamboScene) {
+    cachedRawLamboScene = gltf.scene.clone(true);
+  }
+
+  return buildLamboCarFromScene(gltf.scene);
+}
+
+/**
+ * Spawns an independent AI Rival Lamborghini Aventador directly from the preloaded
+ * /models/player.glb cache with a contrasting paint, sleek rims, and custom UZ plate.
+ */
+export function createRivalLamboFromCache(
+  paint: RivalPaintOption
+): NormalizedPlayerCar | null {
+  if (!cachedRawLamboScene) return null;
+  const cloned = cachedRawLamboScene.clone(true);
+  return buildLamboCarFromScene(cloned, {
+    isRival: true,
+    rivalPaint: paint,
+    initialPlate: RIVAL_PLATE_CONFIG,
+  });
 }
 
 // Compute a tight vertex-level bounding box of `obj` in `space`'s local coordinate frame.
@@ -646,6 +791,7 @@ function buildPlayerCarRig(
   headlightSpots: THREE.SpotLight[];
   nitroFlames: THREE.Group;
   revFlames: THREE.Group;
+  applyPlate: (config: CarPlateConfig) => void;
   disposeRig: () => void;
 } {
   const root = new THREE.Group();
@@ -754,7 +900,14 @@ function buildPlayerCarRig(
   }
   bodyTilt.add(revFlames);
 
+  // Mount authentic rear (+Z facing) Uzbekistan 3D license plate onto bodyTilt
+  const plate: MountedCarPlate = attachLicensePlate(bodyTilt, carId, DEFAULT_PLATE_CONFIG);
+  const applyPlate = (config: CarPlateConfig): void => {
+    plate.update(config);
+  };
+
   const disposeRig = () => {
+    plate.dispose();
     shadowGeo.dispose();
     shadowMat.dispose();
     shadowTex.dispose();
@@ -768,7 +921,7 @@ function buildPlayerCarRig(
     revInnerMat.dispose();
   };
 
-  return { root, bodyTilt, headlightSpots, nitroFlames, revFlames, disposeRig };
+  return { root, bodyTilt, headlightSpots, nitroFlames, revFlames, applyPlate, disposeRig };
 }
 
 // Wrap each wheel object (Mesh or multi-primitive Group) in an axis-aligned pivot THREE.Group
@@ -989,8 +1142,28 @@ async function loadAtlasPlayerCar(
     spinWheels,
     applyBodyColor,
     applyWheelColor,
+    applyPlate: rig.applyPlate,
     dispose,
   };
+}
+
+// Cached raw clone of /models/player3.glb (2015 Dodge Challenger) so Police Chase Mode
+// spawns a YPX Police Interceptor instantly with ZERO extra network downloads!
+let cachedRawDodgeScene: THREE.Group | null = null;
+
+export function disposeCachedPoliceTemplate(): void {
+  cachedRawDodgeScene = null;
+}
+
+export interface PoliceCarInstance {
+  root: THREE.Group;
+  bodyTilt: THREE.Group;
+  wheelSpinPivots: { pivot: THREE.Group; radius: number }[];
+  wheelSteerPivots: THREE.Group[];
+  size: THREE.Vector3;
+  spinWheels: (dist: number) => void;
+  updateStrobe: (time: number, intensityScale?: number) => void;
+  dispose: () => void;
 }
 
 // Load Car 3 (/models/player3.glb) — multi-material 2015 Dodge Challenger
@@ -1011,6 +1184,11 @@ async function loadMultiMatPlayerCar(
       (err) => reject(err)
     );
   });
+
+  // Cache pristine unmutated clone for YPX Police Dodge Challenger in Police Chase Mode!
+  if (!cachedRawDodgeScene) {
+    cachedRawDodgeScene = gltf.scene.clone(true);
+  }
 
   const model = gltf.scene;
 
@@ -1184,6 +1362,7 @@ async function loadMultiMatPlayerCar(
     spinWheels,
     applyBodyColor,
     applyWheelColor,
+    applyPlate: rig.applyPlate,
     dispose,
   };
 }
@@ -1203,6 +1382,284 @@ export async function loadPlayerCarByConfig(
 }
 
 export { getPlayerCarConfig };
+
+/**
+ * Spawns an independent YPX Police Dodge Challenger directly from the preloaded
+ * /models/player3.glb cache with crisp police white livery, flush flashing red/blue
+ * roof lightbar, dynamic strobe PointLight, and rear-only YPX Uzbekistan license plate.
+ */
+export function createPoliceDodgeFromCache(): PoliceCarInstance | null {
+  if (!cachedRawDodgeScene) return null;
+  const model = cachedRawDodgeScene.clone(true);
+  const config = getPlayerCarConfig("car3");
+
+  // Strip embedded Light and Camera nodes BEFORE normalization
+  const nodesToRemove: THREE.Object3D[] = [];
+  model.traverse((child) => {
+    const isLightNode =
+      child instanceof THREE.Light ||
+      child.name === "Light" ||
+      child.name.toLowerCase().includes("punctual");
+    const isCameraNode =
+      child instanceof THREE.Camera ||
+      child.name === "Camera";
+    if (isLightNode || isCameraNode) {
+      nodesToRemove.push(child);
+    }
+  });
+  for (const node of nodesToRemove) {
+    node.parent?.remove(node);
+  }
+
+  const WHEEL_NODE_NAMES = new Set([
+    "Wheel.001", "Wheel.002", "Wheel.003", "Wheel.004",
+    "Wheel001", "Wheel002", "Wheel003", "Wheel004",
+  ]);
+  const wheelObjects: THREE.Object3D[] = [];
+  const clonedMats: THREE.Material[] = [];
+  let policeBodyMat: THREE.MeshStandardMaterial | null = null;
+  let policeRimMat: THREE.MeshStandardMaterial | null = null;
+
+  const isInsideWheel = (obj: THREE.Object3D): boolean => {
+    let cur: THREE.Object3D | null = obj;
+    while (cur && cur !== model) {
+      if (WHEEL_NODE_NAMES.has(cur.name)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  model.traverse((child) => {
+    if (WHEEL_NODE_NAMES.has(child.name)) {
+      wheelObjects.push(child);
+    }
+  });
+
+  model.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    child.castShadow = true;
+    child.receiveShadow = true;
+
+    const inWheel = isInsideWheel(child);
+    const isMulti = Array.isArray(child.material);
+    const mats = isMulti ? (child.material as THREE.Material[]) : [child.material];
+    const nextMats = mats.map((m) => {
+      if (!(m instanceof THREE.MeshStandardMaterial)) return m;
+
+      if (m.name === "Body") {
+        if (!policeBodyMat) {
+          policeBodyMat = m.clone();
+          policeBodyMat.name = "Police_Dodge_Body";
+          // Crisp YPX police white gloss
+          policeBodyMat.color.setHex(0xf1f5f9);
+          policeBodyMat.metalness = 0.44;
+          policeBodyMat.roughness = 0.2;
+          policeBodyMat.envMapIntensity = 1.55;
+          policeBodyMat.needsUpdate = true;
+          clonedMats.push(policeBodyMat);
+        }
+        return policeBodyMat;
+      }
+
+      if (inWheel && m.name === "Middle") {
+        if (!policeRimMat) {
+          policeRimMat = m.clone();
+          policeRimMat.name = "Police_Dodge_Rim";
+          policeRimMat.color.setHex(0x181c24); // tactical matte black rims
+          policeRimMat.metalness = 0.62;
+          policeRimMat.roughness = 0.34;
+          policeRimMat.envMapIntensity = 1.25;
+          policeRimMat.needsUpdate = true;
+          clonedMats.push(policeRimMat);
+        }
+        return policeRimMat;
+      }
+
+      // Clone headlight material so we can keep crisp bright headlights without affecting player Car 3
+      if (m.name.toLowerCase().includes("light") || m.name.toLowerCase().includes("head")) {
+        const lm = m.clone();
+        lm.needsUpdate = true;
+        clonedMats.push(lm);
+        return lm;
+      }
+
+      return m;
+    });
+
+    child.material = isMulti ? nextMats : nextMats[0];
+  });
+
+  // Normalize to POLICE_TARGET_LENGTH (~4.6m), facing -Z, bottom at y = 0
+  const wrapper = new THREE.Group();
+  wrapper.add(model);
+  model.rotation.set(0, config.yawOffset, 0);
+  model.position.set(0, 0, 0);
+  model.scale.setScalar(1);
+  wrapper.updateMatrixWorld(true);
+
+  const rawBox = computeTightBoxInSpace(model, wrapper);
+  const rawSize = rawBox.getSize(new THREE.Vector3());
+  const maxHoriz = Math.max(rawSize.z, rawSize.x, 0.001);
+  const scale = POLICE_TARGET_LENGTH / maxHoriz;
+  model.scale.setScalar(scale);
+  wrapper.updateMatrixWorld(true);
+
+  const scaledBox = computeTightBoxInSpace(model, wrapper);
+  const center = scaledBox.getCenter(new THREE.Vector3());
+  model.position.x -= center.x;
+  model.position.z -= center.z;
+  model.position.y -= scaledBox.min.y;
+  wrapper.updateMatrixWorld(true);
+
+  const finalBox = computeTightBoxInSpace(model, wrapper);
+  const size = finalBox.getSize(new THREE.Vector3());
+
+  const { wheelSpinPivots, wheelSteerPivots } = wrapWheelsInCarSpace(wrapper, wheelObjects);
+
+  const root = new THREE.Group();
+  root.name = "PoliceDodgeRoot";
+  const bodyTilt = new THREE.Group();
+  bodyTilt.name = "PoliceDodgeTilt";
+  bodyTilt.add(wrapper);
+  root.add(bodyTilt);
+
+  // Raycast downward to seat the Police Roof Lightbar 100% flush onto the roof center
+  wrapper.updateMatrixWorld(true);
+  const raycaster = new THREE.Raycaster(
+    new THREE.Vector3(0, size.y + 1.0, 0.08),
+    new THREE.Vector3(0, -1, 0)
+  );
+  const hits = raycaster.intersectObject(wrapper, true);
+  const roofY = hits.length > 0 ? Math.max(size.y * 0.78, hits[0].point.y) : size.y * 0.99;
+
+  // Sleek Police Roof Lightbar (width ~1.06m, dark base + red/blue emissive lenses + center pod)
+  const lightbarGroup = new THREE.Group();
+  lightbarGroup.name = "PoliceLightbar";
+  lightbarGroup.position.set(0, roofY - 0.012, 0.08);
+
+  const baseGeo = new THREE.BoxGeometry(1.06, 0.068, 0.24);
+  const baseMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    metalness: 0.78,
+    roughness: 0.32,
+  });
+  const lensGeo = new THREE.BoxGeometry(0.41, 0.088, 0.19);
+  const redLightMat = new THREE.MeshStandardMaterial({
+    color: 0x7f1d1d,
+    emissive: 0xff1122,
+    emissiveIntensity: 0.2,
+    roughness: 0.18,
+    metalness: 0.12,
+  });
+  const blueLightMat = new THREE.MeshStandardMaterial({
+    color: 0x1e3a8a,
+    emissive: 0x0077ff,
+    emissiveIntensity: 0.2,
+    roughness: 0.18,
+    metalness: 0.12,
+  });
+  const centerPodGeo = new THREE.BoxGeometry(0.18, 0.105, 0.21);
+  const centerPodMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    metalness: 0.65,
+    roughness: 0.28,
+  });
+
+  const baseMesh = new THREE.Mesh(baseGeo, baseMat);
+  baseMesh.position.y = 0.034;
+  const redMesh = new THREE.Mesh(lensGeo, redLightMat);
+  redMesh.position.set(-0.305, 0.082, 0);
+  const blueMesh = new THREE.Mesh(lensGeo, blueLightMat);
+  blueMesh.position.set(0.305, 0.082, 0);
+  const centerPod = new THREE.Mesh(centerPodGeo, centerPodMat);
+  centerPod.position.set(0, 0.085, 0);
+  lightbarGroup.add(baseMesh, redMesh, blueMesh, centerPod);
+
+  // Dynamic alternating red/blue strobe bounce light casting onto road, cars & buildings
+  const strobeLight = new THREE.PointLight(0xff1e33, 0, 18, 1.75);
+  strobeLight.position.set(0, 0.34, 0);
+  lightbarGroup.add(strobeLight);
+
+  bodyTilt.add(lightbarGroup);
+
+  // Contact AO shadow quad underneath police car
+  const shadowGeo = new THREE.PlaneGeometry(size.x * 1.15, size.z * 1.1);
+  const shadowTex = createSoftGlowTexture("rgba(0,0,0,0.88)", "rgba(0,0,0,0.45)");
+  const shadowMat = new THREE.MeshBasicMaterial({
+    color: 0x000000,
+    map: shadowTex,
+    transparent: true,
+    opacity: 0.44,
+    depthWrite: false,
+  });
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.position.set(0, 0.02, 0);
+  root.add(contactShadow);
+
+  // Mount rear-only Uzbekistan YPX plate scaled slightly to match 4.6m police car length
+  const plate: MountedCarPlate = attachLicensePlate(bodyTilt, "car3", POLICE_PLATE_CONFIG);
+  const plateRatio = POLICE_TARGET_LENGTH / CAR_TARGET_LENGTH;
+  plate.group.position.multiplyScalar(plateRatio);
+
+  const spinWheels = (dist: number) => {
+    for (const w of wheelSpinPivots) {
+      w.pivot.rotation.x -= dist / w.radius;
+    }
+  };
+
+  const updateStrobe = (time: number, intensityScale = 1): void => {
+    // Crisp police double-flash pattern alternating Red (left) and Blue (right)
+    const cycle = (time * 3.4) % 2;
+    const redSide = cycle < 1.0;
+    const subPulse = (cycle % 1.0) < 0.24 || ((cycle % 1.0) > 0.34 && (cycle % 1.0) < 0.58);
+    const redOn = redSide && subPulse;
+    const blueOn = !redSide && subPulse;
+
+    redLightMat.emissiveIntensity = redOn ? 4.8 * intensityScale : 0.25;
+    blueLightMat.emissiveIntensity = blueOn ? 4.8 * intensityScale : 0.25;
+    redLightMat.color.setHex(redOn ? 0xff4d5a : 0x5c1118);
+    blueLightMat.color.setHex(blueOn ? 0x4da6ff : 0x102857);
+
+    if (redOn) {
+      strobeLight.color.setHex(0xff1e33);
+      strobeLight.intensity = 22 * intensityScale;
+      strobeLight.position.x = -0.35;
+    } else if (blueOn) {
+      strobeLight.color.setHex(0x0077ff);
+      strobeLight.intensity = 22 * intensityScale;
+      strobeLight.position.x = 0.35;
+    } else {
+      strobeLight.intensity = 0;
+    }
+  };
+
+  const dispose = () => {
+    plate.dispose();
+    clonedMats.forEach((m) => m.dispose());
+    baseGeo.dispose();
+    baseMat.dispose();
+    lensGeo.dispose();
+    redLightMat.dispose();
+    blueLightMat.dispose();
+    centerPodGeo.dispose();
+    centerPodMat.dispose();
+    shadowGeo.dispose();
+    shadowMat.dispose();
+    shadowTex.dispose();
+  };
+
+  return {
+    root,
+    bodyTilt,
+    wheelSpinPivots,
+    wheelSteerPivots,
+    size,
+    spinWheels,
+    updateStrobe,
+    dispose,
+  };
+}
 
 export async function loadTrafficTemplate(
   onProgress?: (pct: number) => void,
@@ -1387,20 +1844,59 @@ export async function loadTrafficTemplate(
     wheelRadii[res.pivot.name] = res.radius;
   }
 
+  const halfWidth = size.x * 0.5;
+  const halfLength = size.z * 0.5;
+
+  const dispose = () => {
+    sharedHeadlightMat.dispose();
+    sharedTaillightMat.dispose();
+    sharedGlassMat.dispose();
+    sharedRimMat.dispose();
+    sharedTireMat.dispose();
+    wrapper.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry?.dispose();
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        for (const m of mats) {
+          if (
+            m &&
+            m !== sharedHeadlightMat &&
+            m !== sharedTaillightMat &&
+            m !== sharedGlassMat &&
+            m !== sharedRimMat &&
+            m !== sharedTireMat
+          ) {
+            m.dispose();
+          }
+        }
+      }
+    });
+  };
+
   return {
     normalizedRoot: wrapper,
     wheelNames,
     wheelRadii,
     size,
+    halfWidth,
+    halfLength,
     sharedHeadlightMat,
     sharedTaillightMat,
     sharedGlassMat,
     sharedRimMat,
     sharedTireMat,
+    dispose,
   };
 }
 
 let sharedTrafficShadowTex: THREE.CanvasTexture | null = null;
+
+function disposeSharedTrafficShadowTex(): void {
+  if (sharedTrafficShadowTex) {
+    sharedTrafficShadowTex.dispose();
+    sharedTrafficShadowTex = null;
+  }
+}
 
 export function createTrafficCarInstance(template: TrafficTemplate): NormalizedTrafficCar {
   const clone = template.normalizedRoot.clone(true);
@@ -1464,32 +1960,427 @@ export function createTrafficCarInstance(template: TrafficTemplate): NormalizedT
   if (!sharedTrafficShadowTex) {
     sharedTrafficShadowTex = createSoftGlowTexture("rgba(0,0,0,0.85)", "rgba(0,0,0,0.4)");
   }
-  const contactShadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(template.size.x * 1.12, template.size.z * 1.08),
-    new THREE.MeshBasicMaterial({
-      map: sharedTrafficShadowTex,
-      transparent: true,
-      opacity: 0.38,
-      depthWrite: false,
-    })
-  );
+  const shadowGeo = new THREE.PlaneGeometry(template.size.x * 1.12, template.size.z * 1.08);
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: sharedTrafficShadowTex,
+    transparent: true,
+    opacity: 0.38,
+    depthWrite: false,
+  });
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
   contactShadow.rotation.x = -Math.PI / 2;
   contactShadow.position.set(0, 0.018, 0);
   root.add(contactShadow);
 
+  const dispose = () => {
+    chassisMaterials.forEach((m) => m.dispose());
+    blinkerLeftMat?.dispose();
+    blinkerRightMat?.dispose();
+    shadowGeo.dispose();
+    shadowMat.dispose();
+  };
+
   return {
+    kind: "car",
     root,
     wheelSpinPivots,
+    wheelSpinDir: 1,
     chassisMaterials,
     blinkerLeftMat,
     blinkerRightMat,
+    restBlinkerColor: 0x8a4600,
+    restBlinkerEmissive: 0xff8c00,
+    restBlinkerEmissiveIntensity: 0,
+    activeBlinkerColor: 0xffa629,
+    activeBlinkerEmissive: 0xff8c00,
     size: template.size,
+    halfWidth: template.halfWidth,
+    halfLength: template.halfLength,
+    dispose,
+  };
+}
+
+const TRUCK_AXLE_NAMES: readonly string[] = [
+  "FrontTires",
+  "TruckTiresBack1",
+  "TruckTiresBack2",
+  "CargoTires01",
+  "CargoTires02",
+];
+
+function isInsideNodeNamed(obj: THREE.Object3D, targetName: string, stopAt: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = obj;
+  while (cur && cur !== stopAt) {
+    if (cur.name === targetName) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+export async function loadTruckTemplate(
+  onProgress?: (pct: number) => void,
+  manager?: THREE.LoadingManager
+): Promise<TruckTemplate> {
+  const gltfLoader = manager ? new GLTFLoader(manager) : defaultLoader;
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    gltfLoader.load(
+      TRUCK_MODEL_PATH,
+      (data) => resolve(data),
+      (evt) => {
+        if (evt.total > 0 && onProgress) onProgress(Math.min(1, evt.loaded / evt.total));
+      },
+      (err) => reject(err)
+    );
+  });
+
+  const model = gltf.scene;
+
+  // Shared PBR materials tuned for GTA 6 Golden Hour / Rainy / Snowy lighting
+  const sharedHeadlightMat = new THREE.MeshStandardMaterial({
+    color: 0xfff5d6,
+    emissive: 0xffd28a,
+    emissiveIntensity: 1.5,
+    roughness: 0.2,
+    metalness: 0.15,
+  });
+  const sharedTaillightMat = new THREE.MeshStandardMaterial({
+    color: 0xb91c1c,
+    emissive: 0xff1f1f,
+    emissiveIntensity: 1.7,
+    roughness: 0.22,
+    metalness: 0.15,
+  });
+  const sharedWindowsMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.88,
+    roughness: 0.12,
+    envMapIntensity: 1.65,
+  });
+  const sharedBlackMat = new THREE.MeshStandardMaterial({
+    color: 0x18181b,
+    metalness: 0.14,
+    roughness: 0.85,
+    envMapIntensity: 0.5,
+  });
+  const sharedMetalLightMat = new THREE.MeshStandardMaterial({
+    color: 0x9ca3af,
+    metalness: 0.72,
+    roughness: 0.3,
+    envMapIntensity: 1.3,
+  });
+  const sharedMetalDarkMat = new THREE.MeshStandardMaterial({
+    color: 0x374151,
+    metalness: 0.68,
+    roughness: 0.38,
+    envMapIntensity: 1.15,
+  });
+  const sharedTrimMat = new THREE.MeshStandardMaterial({
+    color: 0x52525b,
+    metalness: 0.38,
+    roughness: 0.42,
+    envMapIntensity: 1.15,
+  });
+
+  const splitTemplateMats: THREE.MeshStandardMaterial[] = [];
+  const baseBodyTemplateMat = new THREE.MeshStandardMaterial({
+    name: "truck_base_colour",
+    color: 0xe8ecf0,
+    metalness: 0.36,
+    roughness: 0.34,
+    envMapIntensity: 1.25,
+  });
+  splitTemplateMats.push(baseBodyTemplateMat);
+
+  // Assign clean shared materials (keep CargoHoldThing's truck_backlight distinct so we split it L/R)
+  let rearBacklightMesh: THREE.Mesh | null = null;
+  model.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    child.castShadow = true;
+    child.receiveShadow = true;
+
+    const m = child.material;
+    if (!(m instanceof THREE.MeshStandardMaterial)) return;
+
+    const mn = m.name;
+    if (mn === "truck_base_colour") {
+      child.material = baseBodyTemplateMat;
+    } else if (mn === "truck_headlight") {
+      child.material = sharedHeadlightMat;
+    } else if (mn === "truck_backlight") {
+      if (isInsideNodeNamed(child, "CargoHoldThing", model)) {
+        rearBacklightMesh = child;
+      } else {
+        child.material = sharedTaillightMat;
+      }
+    } else if (mn === "truck_windows") {
+      child.material = sharedWindowsMat;
+    } else if (mn === "truck_black_colour") {
+      child.material = sharedBlackMat;
+    } else if (mn === "truck_metal_light") {
+      child.material = sharedMetalLightMat;
+    } else if (mn === "truck_metal_colour") {
+      child.material = sharedMetalDarkMat;
+    } else if (mn === "truck_bc_colour2") {
+      child.material = sharedTrimMat;
+    }
+  });
+
+  // Normalize orientation using editable TRUCK_YAW_OFFSET so cab faces -Z and trailer trails +Z
+  const wrapper = new THREE.Group();
+  wrapper.add(model);
+
+  model.rotation.set(0, TRUCK_YAW_OFFSET, 0);
+  model.position.set(0, 0, 0);
+  model.scale.setScalar(1);
+  wrapper.updateMatrixWorld(true);
+
+  const rawBox = computeTightBoxInSpace(model, wrapper);
+  const rawSize = rawBox.getSize(new THREE.Vector3());
+  const lengthScale = TRUCK_TARGET_LENGTH / Math.max(rawSize.z, 0.001);
+  const widthClampScale = TRUCK_MAX_WIDTH / Math.max(rawSize.x, 0.001);
+  const scale = Math.min(lengthScale, widthClampScale);
+
+  model.scale.setScalar(scale);
+  wrapper.updateMatrixWorld(true);
+
+  const scaledBox = computeTightBoxInSpace(model, wrapper);
+  const center = scaledBox.getCenter(new THREE.Vector3());
+  // Center horizontally (x = 0, z = 0) and rest tire bottoms flush at y = 0
+  model.position.x -= center.x;
+  model.position.z -= center.z;
+  model.position.y -= scaledBox.min.y;
+  wrapper.updateMatrixWorld(true);
+
+  const finalBox = computeTightBoxInSpace(model, wrapper);
+  const size = finalBox.getSize(new THREE.Vector3());
+  const halfWidth = size.x * 0.5;
+  const halfLength = size.z * 0.5;
+
+  // Split CargoHoldThing's truck_backlight triangles into left (x < 0) and right (x >= 0)
+  // in normalized -Z-facing space so turn signals pulse natively without floating boxes.
+  if (rearBacklightMesh) {
+    const rMesh = rearBacklightMesh as THREE.Mesh;
+    const geo = rMesh.geometry.clone();
+    const pos = geo.getAttribute("position");
+    const idx = geo.index;
+
+    if (pos && idx) {
+      wrapper.updateMatrixWorld(true);
+      const invWrapper = new THREE.Matrix4().copy(wrapper.matrixWorld).invert();
+      const toWrapper = new THREE.Matrix4().multiplyMatrices(invWrapper, rMesh.matrixWorld);
+      const tmpCentroid = new THREE.Vector3();
+      const tmpV = new THREE.Vector3();
+      const leftIndices: number[] = [];
+      const rightIndices: number[] = [];
+
+      for (let i = 0; i < idx.count; i += 3) {
+        const a = idx.getX(i);
+        const b = idx.getX(i + 1);
+        const c = idx.getX(i + 2);
+        tmpCentroid.set(0, 0, 0);
+        tmpV.fromBufferAttribute(pos, a).applyMatrix4(toWrapper);
+        tmpCentroid.add(tmpV);
+        tmpV.fromBufferAttribute(pos, b).applyMatrix4(toWrapper);
+        tmpCentroid.add(tmpV);
+        tmpV.fromBufferAttribute(pos, c).applyMatrix4(toWrapper);
+        tmpCentroid.add(tmpV);
+        tmpCentroid.multiplyScalar(1 / 3);
+
+        if (tmpCentroid.x < 0) {
+          leftIndices.push(a, b, c);
+        } else {
+          rightIndices.push(a, b, c);
+        }
+      }
+
+      if (leftIndices.length > 0 && rightIndices.length > 0) {
+        const combined = new (idx.count > 65535 ? Uint32Array : Uint16Array)(
+          leftIndices.length + rightIndices.length
+        );
+        combined.set(leftIndices, 0);
+        combined.set(rightIndices, leftIndices.length);
+        geo.setIndex(new THREE.BufferAttribute(combined, 1));
+        geo.clearGroups();
+        geo.addGroup(0, leftIndices.length, 0);
+        geo.addGroup(leftIndices.length, rightIndices.length, 1);
+        rMesh.geometry = geo;
+
+        const leftMat = sharedTaillightMat.clone();
+        leftMat.name = "truck_backlight_left";
+        const rightMat = sharedTaillightMat.clone();
+        rightMat.name = "truck_backlight_right";
+        splitTemplateMats.push(leftMat, rightMat);
+
+        rMesh.material = [leftMat, rightMat];
+        rMesh.userData.isTruckBlinker = true;
+      } else {
+        rMesh.material = sharedTaillightMat;
+      }
+    } else {
+      rMesh.material = sharedTaillightMat;
+    }
+  }
+
+  // Wrap all 5 axle groups in pivot THREE.Groups centered on each axle's tight Box3 center
+  // in normalized wrapper space (-Z forward, +X right, +Y up) so rotating around X rolls cleanly.
+  const wheelNames: string[] = [];
+  const wheelRadii: Record<string, number> = {};
+  const axleObjects: THREE.Object3D[] = [];
+
+  model.traverse((child) => {
+    if (TRUCK_AXLE_NAMES.includes(child.name)) {
+      axleObjects.push(child);
+    }
+  });
+
+  wrapper.updateMatrixWorld(true);
+  for (const axleObj of axleObjects) {
+    const axleBox = computeTightBoxInSpace(axleObj, wrapper);
+    const axleCenter = axleBox.getCenter(new THREE.Vector3());
+    const axleSize = axleBox.getSize(new THREE.Vector3());
+    const radius = Math.max(0.28, Math.max(axleSize.y, axleSize.z) * 0.5);
+
+    const pivot = new THREE.Group();
+    pivot.name = `${axleObj.name}_pivot`;
+    pivot.position.copy(axleCenter);
+    wrapper.add(pivot);
+    wrapper.updateMatrixWorld(true);
+    pivot.attach(axleObj);
+
+    wheelNames.push(pivot.name);
+    wheelRadii[pivot.name] = radius;
+  }
+
+  const dispose = () => {
+    sharedHeadlightMat.dispose();
+    sharedTaillightMat.dispose();
+    sharedWindowsMat.dispose();
+    sharedBlackMat.dispose();
+    sharedMetalLightMat.dispose();
+    sharedMetalDarkMat.dispose();
+    sharedTrimMat.dispose();
+    splitTemplateMats.forEach((m) => m.dispose());
+    wrapper.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry?.dispose();
+      }
+    });
+  };
+
+  return {
+    normalizedRoot: wrapper,
+    wheelNames,
+    wheelRadii,
+    size,
+    halfWidth,
+    halfLength,
+    sharedHeadlightMat,
+    sharedTaillightMat,
+    sharedWindowsMat,
+    sharedBlackMat,
+    sharedMetalLightMat,
+    sharedMetalDarkMat,
+    sharedTrimMat,
+    dispose,
+  };
+}
+
+export function createTruckInstance(template: TruckTemplate): NormalizedTrafficCar {
+  const clone = template.normalizedRoot.clone(true);
+  const chassisMaterials: THREE.MeshStandardMaterial[] = [];
+  const wheelSpinPivots: { pivot: THREE.Group; radius: number }[] = [];
+
+  let bodyMat: THREE.MeshStandardMaterial | null = null;
+  let blinkerLeftMat: THREE.MeshStandardMaterial | null = null;
+  let blinkerRightMat: THREE.MeshStandardMaterial | null = null;
+  const initialColor = TRUCK_COLORS[Math.floor(Math.random() * TRUCK_COLORS.length)];
+
+  clone.traverse((child) => {
+    if (template.wheelNames.includes(child.name) && child instanceof THREE.Group) {
+      wheelSpinPivots.push({
+        pivot: child,
+        radius: template.wheelRadii[child.name] ?? 0.48,
+      });
+    }
+
+    if (!(child instanceof THREE.Mesh)) return;
+
+    if (child.userData.isTruckBlinker && Array.isArray(child.material) && child.material.length >= 2) {
+      const lMat = child.material[0];
+      const rMat = child.material[1];
+      if (lMat instanceof THREE.MeshStandardMaterial && rMat instanceof THREE.MeshStandardMaterial) {
+        blinkerLeftMat = lMat.clone();
+        blinkerRightMat = rMat.clone();
+        child.material = [blinkerLeftMat, blinkerRightMat];
+      }
+      return;
+    }
+
+    const m = child.material;
+    if (m instanceof THREE.MeshStandardMaterial && m.name === "truck_base_colour") {
+      if (!bodyMat) {
+        bodyMat = m.clone();
+        bodyMat.color.setHex(initialColor);
+        chassisMaterials.push(bodyMat);
+      }
+      child.material = bodyMat;
+    }
+  });
+
+  const root = new THREE.Group();
+  root.name = "TrafficSemiTruck";
+  root.add(clone);
+
+  // Full-footprint contact AO shadow quad under both cab and cargo trailer
+  if (!sharedTrafficShadowTex) {
+    sharedTrafficShadowTex = createSoftGlowTexture("rgba(0,0,0,0.85)", "rgba(0,0,0,0.4)");
+  }
+  const shadowGeo = new THREE.PlaneGeometry(template.size.x * 1.16, template.size.z * 1.07);
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: sharedTrafficShadowTex,
+    transparent: true,
+    opacity: 0.46,
+    depthWrite: false,
+  });
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.position.set(0, 0.018, 0);
+  root.add(contactShadow);
+
+  const dispose = () => {
+    chassisMaterials.forEach((m) => m.dispose());
+    blinkerLeftMat?.dispose();
+    blinkerRightMat?.dispose();
+    shadowGeo.dispose();
+    shadowMat.dispose();
+  };
+
+  return {
+    kind: "truck",
+    root,
+    wheelSpinPivots,
+    wheelSpinDir: -1,
+    chassisMaterials,
+    blinkerLeftMat,
+    blinkerRightMat,
+    restBlinkerColor: 0xb91c1c,
+    restBlinkerEmissive: 0xff1f1f,
+    restBlinkerEmissiveIntensity: 1.7,
+    activeBlinkerColor: 0xffa629,
+    activeBlinkerEmissive: 0xff7b00,
+    size: template.size,
+    halfWidth: template.halfWidth,
+    halfLength: template.halfLength,
+    dispose,
   };
 }
 
 export function assignRandomTrafficColor(car: NormalizedTrafficCar): void {
-  const colorHex = TRAFFIC_COLORS[Math.floor(Math.random() * TRAFFIC_COLORS.length)];
+  const palette = car.kind === "truck" ? TRUCK_COLORS : TRAFFIC_COLORS;
+  const colorHex = palette[Math.floor(Math.random() * palette.length)];
   for (const mat of car.chassisMaterials) {
     mat.color.setHex(colorHex);
   }
 }
+
+export { disposeSharedTrafficShadowTex };
