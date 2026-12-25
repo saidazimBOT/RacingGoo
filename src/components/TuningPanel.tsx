@@ -26,6 +26,7 @@ import { CarTuningConfig, PlayerCarConfig, UpgradeLevel } from "@/game/types";
 interface TuningPanelProps {
   tuning: CarTuningConfig;
   selectedCar: PlayerCarConfig;
+  isShortScreen?: boolean;
   onChange: (next: CarTuningConfig) => void;
   onRevEngine: () => void;
   onClose: () => void;
@@ -45,6 +46,7 @@ function isLightHex(hex: string): boolean {
 export default function TuningPanel({
   tuning,
   selectedCar,
+  isShortScreen = false,
   onChange,
   onRevEngine,
   onClose,
@@ -82,7 +84,11 @@ export default function TuningPanel({
   return (
     <aside
       aria-label="Avtomobil tyuning paneli"
-      className="pointer-events-auto fixed z-30 bottom-0 inset-x-0 md:inset-x-auto md:right-4 md:top-16 md:bottom-4 md:w-[348px] max-h-[56dvh] md:max-h-none flex flex-col rounded-t-3xl md:rounded-3xl bg-slate-950/68 backdrop-blur-xl border border-white/15 shadow-[0_-12px_40px_rgba(0,0,0,0.55),0_20px_60px_rgba(0,0,0,0.6)] overflow-hidden"
+      className={`pointer-events-auto fixed z-30 flex flex-col bg-slate-950/72 backdrop-blur-xl border border-white/15 shadow-[0_-12px_40px_rgba(0,0,0,0.55),0_20px_60px_rgba(0,0,0,0.6)] overflow-hidden ${
+        isShortScreen
+          ? "right-2 top-12 bottom-2 w-[300px] max-h-[82dvh] rounded-2xl text-xs"
+          : "bottom-0 inset-x-0 md:inset-x-auto md:right-4 md:top-16 md:bottom-4 md:w-[348px] max-h-[56dvh] md:max-h-none rounded-t-3xl md:rounded-3xl"
+      }`}
     >
       {/* Mobile drag indicator */}
       <div className="md:hidden flex justify-center pt-2 pb-1">

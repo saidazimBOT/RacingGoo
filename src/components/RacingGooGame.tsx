@@ -148,7 +148,9 @@ export default function RacingGooGame() {
   const [muted, setMuted] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [isPortrait, setIsPortrait] = useState(false);
-  const [isShortLandscape, setIsShortLandscape] = useState(false);
+  const [isShortScreen, setIsShortScreen] = useState(false);
+  const [isSmallPortrait, setIsSmallPortrait] = useState(false);
+  const isShortLandscape = isShortScreen && !isPortrait;
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenToast, setFullscreenToast] = useState<string | null>(null);
   const fsToastTimerRef = useRef<number | null>(null);
@@ -203,35 +205,37 @@ export default function RacingGooGame() {
     }
   }, []);
 
-  // Instant automatic Mobile Mode + orientation + visualViewport detection
-  useEffect(() => {
-    const checkViewport = () => {
-      const mobile = detectMobileMode();
-      const vw = window.visualViewport?.width ?? window.innerWidth;
-      const vh = window.visualViewport?.height ?? window.innerHeight;
-      const portrait = vh > vw;
-      setIsMobile(mobile);
-      setIsPortrait(portrait);
-      setIsShortLandscape(mobile && !portrait && vh <= 500);
-      engineRef.current?.forceResize();
-    };
-    checkViewport();
-    window.addEventListener("resize", checkViewport);
-    window.addEventListener("orientationchange", checkViewport);
-    window.visualViewport?.addEventListener("resize", checkViewport);
-    return () => {
-      window.removeEventListener("resize", checkViewport);
-      window.removeEventListener("orientationchange", checkViewport);
-      window.visualViewport?.removeEventListener("resize", checkViewport);
-    };
+  // Instant automatic Mobile Mode + orientation + height-aware responsive detection
+  const updateViewportFlags = useCallback(() => {
+    const mobile = detectMobileMode();
+    const vw = window.visualViewport?.width ?? window.innerWidth;
+    const vh = window.visualViewport?.height ?? window.innerHeight;
+    const portrait = vh > vw;
+    setIsMobile(mobile);
+    setIsPortrait(portrait);
+    setIsShortScreen(vh <= 540);
+    setIsSmallPortrait(vw <= 480 && portrait);
+    engineRef.current?.forceResize();
   }, []);
+
+  useEffect(() => {
+    updateViewportFlags();
+    window.addEventListener("resize", updateViewportFlags);
+    window.addEventListener("orientationchange", updateViewportFlags);
+    window.visualViewport?.addEventListener("resize", updateViewportFlags);
+    return () => {
+      window.removeEventListener("resize", updateViewportFlags);
+      window.removeEventListener("orientationchange", updateViewportFlags);
+      window.visualViewport?.removeEventListener("resize", updateViewportFlags);
+    };
+  }, [updateViewportFlags]);
 
   // Track Fullscreen API state (standard + WebKit vendor prefix) & resize engine promptly
   const scheduleEngineResize = useCallback(() => {
-    engineRef.current?.forceResize();
-    window.setTimeout(() => engineRef.current?.forceResize(), 100);
-    window.setTimeout(() => engineRef.current?.forceResize(), 300);
-  }, []);
+    updateViewportFlags();
+    window.setTimeout(updateViewportFlags, 100);
+    window.setTimeout(updateViewportFlags, 300);
+  }, [updateViewportFlags]);
 
   useEffect(() => {
     const readFsState = () => {
@@ -856,120 +860,183 @@ export default function RacingGooGame() {
       {/* Subtle Top & Bottom Atmospheric Contrast Scrims on Start Screen */}
       {hud.phase === "menu" && splashComplete && !modeSelectOpen && (
         <>
-          <div className="pointer-events-none absolute inset-x-0 top-0 h-56 bg-gradient-to-b from-black/60 via-black/25 to-transparent z-10" />
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-black/70 via-black/28 to-transparent z-10" />
+          <div
+            className={`pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-black/60 via-black/22 to-transparent z-10 ${
+              isShortScreen ? "h-28" : "h-56"
+            }`}
+          />
+          <div
+            className={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/72 via-black/26 to-transparent z-10 ${
+              isShortScreen ? "h-28" : "h-44"
+            }`}
+          />
         </>
       )}
 
       {/* ===================== START SCREEN OVERLAY ===================== */}
       {hud.phase === "menu" && splashComplete && !modeSelectOpen && (
         <div
-          className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between px-4 ${
-            sidePanelOpen ? "items-start md:pl-8" : "items-center"
+          className={`pointer-events-none fixed inset-0 h-[100dvh] w-[100dvw] z-20 flex flex-col justify-between overflow-hidden ${
+            sidePanelOpen && !isShortScreen ? "items-start md:pl-8 px-4" : "items-center px-3"
           }`}
           style={{
-            paddingTop: "max(14px, env(safe-area-inset-top))",
-            paddingBottom: "max(16px, env(safe-area-inset-bottom))",
-            paddingLeft: "max(14px, env(safe-area-inset-left))",
-            paddingRight: "max(14px, env(safe-area-inset-right))",
+            paddingTop: isShortScreen
+              ? "max(8px, env(safe-area-inset-top))"
+              : "max(14px, env(safe-area-inset-top))",
+            paddingBottom: isShortScreen
+              ? "max(8px, env(safe-area-inset-bottom))"
+              : "max(14px, env(safe-area-inset-bottom))",
+            paddingLeft: isShortScreen
+              ? "max(10px, env(safe-area-inset-left))"
+              : "max(14px, env(safe-area-inset-left))",
+            paddingRight: isShortScreen
+              ? "max(10px, env(safe-area-inset-right))"
+              : "max(14px, env(safe-area-inset-right))",
           }}
         >
-          {/* Top / Upper-Center: Title + Weather Selector + TYUNING + NOMER Buttons */}
+          {/* TOP ZONE: Title + Weather Pill (+ TYUNING/NOMER/BEST only on non-short screens) */}
           <div
-            className={`pointer-events-auto flex flex-col gap-3 sm:gap-4 mt-1 sm:mt-3 transition-all duration-300 ${
-              sidePanelOpen ? "items-center md:items-start w-full md:w-auto" : "items-center"
+            className={`pointer-events-auto flex flex-col transition-all duration-200 ${
+              isShortScreen
+                ? "items-center gap-1.5 mt-0"
+                : isSmallPortrait
+                ? "items-center gap-2 mt-10"
+                : sidePanelOpen
+                ? "items-center md:items-start w-full md:w-auto gap-3 mt-2"
+                : "items-center gap-3.5 mt-3"
             }`}
           >
             {/* Sleek Racing Typography Title */}
-            <div className={`flex flex-col ${sidePanelOpen ? "items-center md:items-start" : "items-center"}`}>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="h-[2px] w-7 bg-[#00a2ff] rounded-full" />
-                <span className="text-[11px] font-bold tracking-[0.28em] uppercase text-[#7dd3fc] drop-shadow">
-                  Endless Highway 3D
-                </span>
-                <span className="h-[2px] w-7 bg-[#00a2ff] rounded-full" />
-              </div>
+            <div
+              className={`flex flex-col ${
+                sidePanelOpen && !isShortScreen ? "items-center md:items-start" : "items-center"
+              }`}
+            >
+              {!isShortScreen && (
+                <div className={`flex items-center gap-2 ${isSmallPortrait ? "mb-0.5" : "mb-1"}`}>
+                  <span className="h-[2px] w-6 bg-[#00a2ff] rounded-full" />
+                  <span
+                    className={`font-bold tracking-[0.26em] uppercase text-[#7dd3fc] drop-shadow ${
+                      isSmallPortrait ? "text-[9px]" : "text-[11px]"
+                    }`}
+                  >
+                    Endless Highway 3D
+                  </span>
+                  <span className="h-[2px] w-6 bg-[#00a2ff] rounded-full" />
+                </div>
+              )}
               <h1
-                className={`font-black italic tracking-tighter leading-none text-white drop-shadow-[0_6px_28px_rgba(0,0,0,0.65)] transition-all duration-300 ${
-                  sidePanelOpen ? "text-4xl sm:text-5xl md:text-6xl" : "text-5xl sm:text-7xl md:text-8xl"
+                className={`font-black italic tracking-tighter leading-none text-white drop-shadow-[0_6px_24px_rgba(0,0,0,0.65)] transition-all duration-200 ${
+                  isShortScreen
+                    ? "text-3xl"
+                    : isSmallPortrait
+                    ? "text-4xl"
+                    : sidePanelOpen
+                    ? "text-5xl md:text-6xl"
+                    : "text-6xl sm:text-7xl md:text-8xl"
                 }`}
               >
                 Racing<span className="text-[#00a2ff]">Goo</span>
               </h1>
             </div>
 
-            {/* Weather Selector + TYUNING Button */}
+            {/* Weather Selector (+ TYUNING/NOMER buttons inline on Portrait & Desktop only; moved to bottom dock on Short Landscape) */}
             <div className="flex flex-wrap items-center justify-center gap-2">
               <div
                 role="group"
                 aria-label="Weather selector"
-                className="flex items-center gap-1 sm:gap-2 p-1.5 rounded-2xl bg-black/45 backdrop-blur-md border border-white/15 shadow-2xl"
+                className={`flex items-center rounded-2xl bg-black/48 backdrop-blur-md border border-white/15 shadow-xl ${
+                  isShortScreen
+                    ? "gap-1 p-1"
+                    : isSmallPortrait
+                    ? "gap-1 p-1"
+                    : "gap-1.5 p-1.5"
+                }`}
               >
                 {WEATHER_OPTIONS.map((w) => {
                   const Icon = w.icon;
                   const active = hud.weather === w.id;
+                  const showEn = !isShortScreen && !isSmallPortrait;
                   return (
                     <button
                       key={w.id}
                       type="button"
                       onClick={() => handleWeatherChange(w.id)}
-                      className={`group flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 rounded-xl border text-xs sm:text-sm font-bold transition-all duration-200 cursor-pointer ${
+                      className={`group flex items-center rounded-xl border font-bold transition-all duration-200 cursor-pointer ${
+                        isShortScreen
+                          ? "gap-1 px-2.5 py-1 text-[11px]"
+                          : isSmallPortrait
+                          ? "gap-1.5 px-3 py-1.5 text-xs"
+                          : "gap-2 px-4 py-2 text-sm"
+                      } ${
                         active
                           ? w.activeClass
                           : "bg-white/5 text-white/85 border-transparent hover:bg-white/15 hover:text-white"
                       }`}
                     >
-                      <Icon className="w-4 h-4 shrink-0" />
+                      <Icon className={isShortScreen ? "w-3.5 h-3.5 shrink-0" : "w-4 h-4 shrink-0"} />
                       <span className="flex items-center gap-1 leading-none">
                         <span>{w.uz}</span>
-                        <span
-                          className={`hidden sm:inline text-[11px] font-semibold ${
-                            active ? "opacity-75" : "text-white/55"
-                          }`}
-                        >
-                          ({w.en})
-                        </span>
+                        {showEn && (
+                          <span
+                            className={`hidden sm:inline text-[11px] font-semibold ${
+                              active ? "opacity-75" : "text-white/55"
+                            }`}
+                          >
+                            ({w.en})
+                          </span>
+                        )}
                       </span>
                     </button>
                   );
                 })}
               </div>
 
-              {/* Stylish TYUNING & NOMER Buttons */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleToggleTuning(!tuningOpen)}
-                  aria-expanded={tuningOpen}
-                  className={`group flex items-center gap-2 px-4 sm:px-5 py-3 rounded-2xl border backdrop-blur-md text-xs sm:text-sm font-black italic tracking-wider uppercase transition-all duration-200 cursor-pointer shadow-2xl ${
-                    tuningOpen
-                      ? "bg-[#00a2ff] text-white border-[#7dd3fc] shadow-[0_0_28px_rgba(0,162,255,0.65)]"
-                      : "bg-black/50 text-white border-[#00a2ff]/55 hover:bg-[#00a2ff] hover:border-white hover:shadow-[0_0_28px_rgba(0,162,255,0.55)]"
-                  }`}
-                >
-                  <Wrench className="w-4 h-4 shrink-0 text-[#38bdf8] group-hover:text-white transition-transform duration-200 group-hover:rotate-12" />
-                  <span>TYUNING</span>
-                </button>
+              {/* Portrait & Desktop: TYUNING & NOMER buttons stay up here */}
+              {!isShortScreen && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleTuning(!tuningOpen)}
+                    aria-expanded={tuningOpen}
+                    className={`group flex items-center gap-1.5 rounded-2xl border backdrop-blur-md font-black italic tracking-wider uppercase transition-all duration-200 cursor-pointer shadow-2xl ${
+                      isSmallPortrait
+                        ? "px-3.5 py-2 text-xs"
+                        : "px-5 py-3 text-sm"
+                    } ${
+                      tuningOpen
+                        ? "bg-[#00a2ff] text-white border-[#7dd3fc] shadow-[0_0_28px_rgba(0,162,255,0.65)]"
+                        : "bg-black/50 text-white border-[#00a2ff]/55 hover:bg-[#00a2ff] hover:border-white hover:shadow-[0_0_28px_rgba(0,162,255,0.55)]"
+                    }`}
+                  >
+                    <Wrench className={`${isSmallPortrait ? "w-3.5 h-3.5" : "w-4 h-4"} shrink-0 text-[#38bdf8] group-hover:text-white transition-transform duration-200 group-hover:rotate-12`} />
+                    <span>TYUNING</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => handleTogglePlate(!plateOpen)}
-                  aria-expanded={plateOpen}
-                  className={`group flex items-center gap-2 px-4 sm:px-5 py-3 rounded-2xl border backdrop-blur-md text-xs sm:text-sm font-black italic tracking-wider uppercase transition-all duration-200 cursor-pointer shadow-2xl ${
-                    plateOpen
-                      ? "bg-[#0099B5] text-white border-[#7dd3fc] shadow-[0_0_28px_rgba(0,153,181,0.65)]"
-                      : "bg-black/50 text-white border-[#0099B5]/60 hover:bg-[#0099B5] hover:border-white hover:shadow-[0_0_28px_rgba(0,153,181,0.55)]"
-                  }`}
-                >
-                  <MiniPlateIcon className="w-6 h-3 shrink-0 text-[#0f172a] transition-transform duration-200 group-hover:scale-110" />
-                  <span>Nomer</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => handleTogglePlate(!plateOpen)}
+                    aria-expanded={plateOpen}
+                    className={`group flex items-center gap-1.5 rounded-2xl border backdrop-blur-md font-black italic tracking-wider uppercase transition-all duration-200 cursor-pointer shadow-2xl ${
+                      isSmallPortrait
+                        ? "px-3.5 py-2 text-xs"
+                        : "px-5 py-3 text-sm"
+                    } ${
+                      plateOpen
+                        ? "bg-[#0099B5] text-white border-[#7dd3fc] shadow-[0_0_28px_rgba(0,153,181,0.65)]"
+                        : "bg-black/50 text-white border-[#0099B5]/60 hover:bg-[#0099B5] hover:border-white hover:shadow-[0_0_28px_rgba(0,153,181,0.55)]"
+                    }`}
+                  >
+                    <MiniPlateIcon className={`${isSmallPortrait ? "w-5 h-2.5" : "w-6 h-3"} shrink-0 text-[#0f172a] transition-transform duration-200 group-hover:scale-110`} />
+                    <span>Nomer</span>
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Best Score Badge (only when player has a record and panels closed) */}
-            {hud.bestScore > 0 && !sidePanelOpen && (
-              <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/40 backdrop-blur-sm border border-white/10 text-xs font-bold text-amber-300">
+            {/* Best Score Badge on Portrait & Desktop (on Short Landscape it sits cleanly in the bottom dock!) */}
+            {!isShortScreen && hud.bestScore > 0 && !sidePanelOpen && (
+              <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/42 backdrop-blur-sm border border-white/10 text-xs font-bold text-amber-300">
                 <Trophy className="w-3.5 h-3.5" />
                 <span className="font-[family-name:var(--font-mono)]">
                   BEST {hud.bestScore.toLocaleString()}
@@ -978,9 +1045,111 @@ export default function RacingGooGame() {
             )}
           </div>
 
-          {/* Very Bottom: Car Badge + Controls Hint + Bold Prominent PLAY Button (hidden while Tuning/Nomer panel is open) */}
-          {!sidePanelOpen && (
-            <div className="pointer-events-auto flex flex-col items-center gap-2.5 sm:gap-3 w-full max-w-sm mb-1 sm:mb-2">
+          {/* BOTTOM DOCK */}
+          {!sidePanelOpen && isShortScreen ? (
+            /* Short Landscape Bottom Dock: compact info row + horizontal TYUNING | NOMER | PLAY bar */
+            <div className="pointer-events-auto flex flex-col items-center gap-1.5 w-full pb-0.5">
+              {/* Info Row: Car Badge + BEST Pill side-by-side */}
+              <div className="flex items-center justify-center gap-2">
+                {hud.modelsReady && (
+                  <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-black/52 backdrop-blur-md border border-white/15 shadow">
+                    <span className="text-[11px] font-black italic tracking-wider uppercase text-white">
+                      {activeCar.name}
+                    </span>
+                    <div className="flex items-center gap-1" role="tablist" aria-label="Choose car">
+                      {PLAYER_CARS.map((car) => {
+                        const selected = car.id === hud.selectedCarId;
+                        return (
+                          <button
+                            key={car.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={selected}
+                            aria-label={car.name}
+                            onClick={() => handleSelectCar(car.id)}
+                            className={`rounded-full transition-all duration-200 cursor-pointer ${
+                              selected
+                                ? "w-3.5 h-1.5 bg-[#00a2ff] shadow-[0_0_8px_rgba(0,162,255,0.9)]"
+                                : "w-1.5 h-1.5 bg-white/35 hover:bg-white/70"
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <span className="font-[family-name:var(--font-mono)] text-[10px] font-bold text-[#7dd3fc] tabular-nums">
+                      {activeCarIndex + 1}/{PLAYER_CARS.length}
+                    </span>
+                  </div>
+                )}
+
+                {hud.bestScore > 0 && (
+                  <div className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/50 backdrop-blur-md border border-white/12 text-[11px] font-bold text-amber-300 shadow">
+                    <Trophy className="w-3 h-3" />
+                    <span className="font-[family-name:var(--font-mono)] tabular-nums">
+                      BEST {hud.bestScore.toLocaleString()}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Compact Horizontal Action Bar */}
+              {hud.loadError ? (
+                <div className="px-3 py-1.5 rounded-xl bg-red-950/85 border border-red-500/50 text-center text-xs text-red-200">
+                  {hud.loadError}
+                </div>
+              ) : !hud.modelsReady ? (
+                <div className="w-56 flex flex-col items-center gap-1">
+                  <div className="text-[10px] font-bold tracking-[0.2em] uppercase text-white/90">
+                    Loading Garage… {Math.round(hud.loadingProgress * 100)}%
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
+                    <div
+                      className="h-full bg-[#00a2ff] transition-all duration-150"
+                      style={{ width: `${Math.max(8, hud.loadingProgress * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleTuning(!tuningOpen)}
+                    aria-expanded={tuningOpen}
+                    className="h-10 px-3 rounded-xl bg-black/58 backdrop-blur-md border border-[#00a2ff]/55 hover:bg-[#00a2ff] text-white text-xs font-black italic tracking-wider uppercase flex items-center gap-1.5 shadow-lg active:scale-95 transition cursor-pointer"
+                  >
+                    <Wrench className="w-3.5 h-3.5 text-[#38bdf8]" />
+                    <span>TYUNING</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTogglePlate(!plateOpen)}
+                    aria-expanded={plateOpen}
+                    className="h-10 px-3 rounded-xl bg-black/58 backdrop-blur-md border border-[#0099B5]/60 hover:bg-[#0099B5] text-white text-xs font-black italic tracking-wider uppercase flex items-center gap-1.5 shadow-lg active:scale-95 transition cursor-pointer"
+                  >
+                    <MiniPlateIcon className="w-5 h-2.5 text-[#0f172a]" />
+                    <span>NOMER</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleOpenModeSelect}
+                    className="group relative h-10 min-w-[140px] px-7 rounded-xl bg-white text-black font-black italic text-sm tracking-wider uppercase flex items-center justify-center gap-2 border-2 border-white shadow-[0_8px_28px_rgba(0,0,0,0.55),0_0_20px_rgba(0,162,255,0.45)] hover:bg-[#00a2ff] hover:text-white active:scale-95 transition cursor-pointer overflow-hidden"
+                  >
+                    <span className="absolute inset-y-0 left-0 w-1.5 bg-[#00a2ff] group-hover:bg-white transition-colors" />
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>PLAY</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : !sidePanelOpen ? (
+            /* Portrait & Desktop Bottom Zone */
+            <div
+              className={`pointer-events-auto flex flex-col items-center w-full max-w-sm ${
+                isSmallPortrait ? "gap-2 mb-1" : "gap-3 mb-2"
+              }`}
+            >
               {/* Compact Minimal Selected Car Badge */}
               {hud.modelsReady && (
                 <div className="flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-black/50 backdrop-blur-md border border-white/15 shadow-lg">
@@ -1073,15 +1242,19 @@ export default function RacingGooGame() {
                 <button
                   type="button"
                   onClick={handleOpenModeSelect}
-                  className="group relative w-64 sm:w-72 py-4 px-8 rounded-2xl bg-white text-black font-black italic text-2xl sm:text-3xl tracking-wider uppercase flex items-center justify-center gap-3 border-2 border-white shadow-[0_12px_40px_rgba(0,0,0,0.55),0_0_24px_rgba(0,162,255,0.4)] hover:bg-[#00a2ff] hover:text-white hover:border-[#7dd3fc] hover:shadow-[0_12px_42px_rgba(0,162,255,0.6)] active:scale-95 transition-all duration-200 cursor-pointer overflow-hidden"
+                  className={`group relative rounded-2xl bg-white text-black font-black italic tracking-wider uppercase flex items-center justify-center gap-3 border-2 border-white shadow-[0_12px_40px_rgba(0,0,0,0.55),0_0_24px_rgba(0,162,255,0.4)] hover:bg-[#00a2ff] hover:text-white hover:border-[#7dd3fc] hover:shadow-[0_12px_42px_rgba(0,162,255,0.6)] active:scale-95 transition-all duration-200 cursor-pointer overflow-hidden ${
+                    isSmallPortrait
+                      ? "w-56 py-3 px-6 text-xl"
+                      : "w-64 sm:w-72 py-4 px-8 text-2xl sm:text-3xl"
+                  }`}
                 >
                   <span className="absolute inset-y-0 left-0 w-2 bg-[#00a2ff] group-hover:bg-white transition-colors" />
-                  <Play className="w-7 h-7 fill-current" />
+                  <Play className={`${isSmallPortrait ? "w-5 h-5" : "w-7 h-7"} fill-current`} />
                   <span>PLAY</span>
                 </button>
               )}
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -1092,17 +1265,25 @@ export default function RacingGooGame() {
             type="button"
             onClick={() => handleCycleCar(-1)}
             aria-label="Previous car"
-            className="fixed left-3 md:left-6 top-1/2 -translate-y-1/2 z-30 w-11 h-11 sm:w-12 sm:h-12 md:w-14 md:h-14 rounded-full bg-black/45 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-[0_8px_28px_rgba(0,0,0,0.45)] hover:bg-[#00a2ff]/25 hover:border-[#38bdf8] hover:shadow-[0_0_24px_rgba(0,162,255,0.65)] active:scale-90 transition-all duration-200 cursor-pointer"
+            className={`fixed top-1/2 -translate-y-1/2 z-30 rounded-full bg-black/45 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-[0_8px_28px_rgba(0,0,0,0.45)] hover:bg-[#00a2ff]/25 hover:border-[#38bdf8] hover:shadow-[0_0_24px_rgba(0,162,255,0.65)] active:scale-90 transition-all duration-200 cursor-pointer ${
+              isShortScreen
+                ? "left-2.5 w-10 h-10"
+                : "left-3 md:left-6 w-11 h-11 sm:w-12 sm:h-12 md:w-14 md:h-14"
+            }`}
           >
-            <ChevronLeft className="w-6 h-6 sm:w-7 sm:h-7 -ml-0.5" />
+            <ChevronLeft className={`${isShortScreen ? "w-5 h-5" : "w-6 h-6 sm:w-7 sm:h-7"} -ml-0.5`} />
           </button>
           <button
             type="button"
             onClick={() => handleCycleCar(1)}
             aria-label="Next car"
-            className="fixed right-3 md:right-6 top-1/2 -translate-y-1/2 z-30 w-11 h-11 sm:w-12 sm:h-12 md:w-14 md:h-14 rounded-full bg-black/45 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-[0_8px_28px_rgba(0,0,0,0.45)] hover:bg-[#00a2ff]/25 hover:border-[#38bdf8] hover:shadow-[0_0_24px_rgba(0,162,255,0.65)] active:scale-90 transition-all duration-200 cursor-pointer"
+            className={`fixed top-1/2 -translate-y-1/2 z-30 rounded-full bg-black/45 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-[0_8px_28px_rgba(0,0,0,0.45)] hover:bg-[#00a2ff]/25 hover:border-[#38bdf8] hover:shadow-[0_0_24px_rgba(0,162,255,0.65)] active:scale-90 transition-all duration-200 cursor-pointer ${
+              isShortScreen
+                ? "right-2.5 w-10 h-10"
+                : "right-3 md:right-6 w-11 h-11 sm:w-12 sm:h-12 md:w-14 md:h-14"
+            }`}
           >
-            <ChevronRight className="w-6 h-6 sm:w-7 sm:h-7 ml-0.5" />
+            <ChevronRight className={`${isShortScreen ? "w-5 h-5" : "w-6 h-6 sm:w-7 sm:h-7"} ml-0.5`} />
           </button>
         </>
       )}
@@ -1112,6 +1293,7 @@ export default function RacingGooGame() {
         <TuningPanel
           tuning={tuning}
           selectedCar={activeCar}
+          isShortScreen={isShortScreen}
           onChange={handleTuningChange}
           onRevEngine={handleRevEngine}
           onClose={() => handleToggleTuning(false)}
@@ -1123,6 +1305,7 @@ export default function RacingGooGame() {
         <PlateModal
           plate={plate}
           selectedCar={activeCar}
+          isShortScreen={isShortScreen}
           onChange={handlePlateChange}
           onClose={() => handleTogglePlate(false)}
         />
@@ -1131,20 +1314,32 @@ export default function RacingGooGame() {
       {/* Top-Left Corner on Start Screen: Sozlamalar + Smart PWA Install Button */}
       {hud.phase === "menu" && splashComplete && !sidePanelOpen && !modeSelectOpen && (
         <div
-          className="fixed z-30 flex flex-col items-start gap-2"
+          className={`fixed z-30 flex items-start ${
+            isShortScreen ? "flex-row gap-1.5" : "flex-col gap-2"
+          }`}
           style={{
-            top: "max(14px, env(safe-area-inset-top))",
-            left: "max(14px, env(safe-area-inset-left))",
+            top: isShortScreen
+              ? "max(8px, env(safe-area-inset-top))"
+              : "max(14px, env(safe-area-inset-top))",
+            left: isShortScreen
+              ? "max(10px, env(safe-area-inset-left))"
+              : "max(14px, env(safe-area-inset-left))",
           }}
         >
           <button
             type="button"
             onClick={handleOpenSettings}
             aria-label="Sozlamalar"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black/45 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 hover:border-amber-300/60 transition cursor-pointer shadow-lg"
+            className={`inline-flex items-center gap-1.5 rounded-xl bg-black/48 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 hover:border-amber-300/60 transition cursor-pointer shadow-lg ${
+              isShortScreen ? "px-2.5 py-1.5 h-9" : "px-3 py-2"
+            }`}
           >
-            <Settings className="w-4 h-4 text-amber-300" />
-            <span className="hidden sm:inline text-[11px] font-black italic uppercase tracking-wider">
+            <Settings className={`${isShortScreen ? "w-3.5 h-3.5" : "w-4 h-4"} text-amber-300`} />
+            <span
+              className={`font-black italic uppercase tracking-wider ${
+                isShortScreen ? "text-[11px]" : "hidden sm:inline text-[11px]"
+              }`}
+            >
               Sozlamalar
             </span>
           </button>
@@ -1155,27 +1350,43 @@ export default function RacingGooGame() {
       {/* Top-Right Fullscreen & Mute Buttons on Start Screen */}
       {hud.phase === "menu" && splashComplete && !modeSelectOpen && (
         <div
-          className="fixed z-30 flex items-center gap-2"
+          className={`fixed z-30 flex items-center ${isShortScreen ? "gap-1.5" : "gap-2"}`}
           style={{
-            top: "max(14px, env(safe-area-inset-top))",
-            right: "max(14px, env(safe-area-inset-right))",
+            top: isShortScreen
+              ? "max(8px, env(safe-area-inset-top))"
+              : "max(14px, env(safe-area-inset-top))",
+            right: isShortScreen
+              ? "max(10px, env(safe-area-inset-right))"
+              : "max(14px, env(safe-area-inset-right))",
           }}
         >
           <button
             type="button"
             onClick={handleToggleFullscreen}
             aria-label={isFullscreen ? "To'liq ekrandan chiqish" : "To'liq ekran"}
-            className="p-2.5 rounded-xl bg-black/45 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 transition cursor-pointer"
+            className={`flex items-center justify-center rounded-xl bg-black/48 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 transition cursor-pointer ${
+              isShortScreen ? "w-9 h-9" : "p-2.5"
+            }`}
           >
-            {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
+            {isFullscreen ? (
+              <Minimize2 className={isShortScreen ? "w-4 h-4" : "w-5 h-5"} />
+            ) : (
+              <Maximize2 className={isShortScreen ? "w-4 h-4" : "w-5 h-5"} />
+            )}
           </button>
           <button
             type="button"
             onClick={handleMuteToggle}
             aria-label={muted ? "Unmute sound" : "Mute sound"}
-            className="p-2.5 rounded-xl bg-black/45 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 transition cursor-pointer"
+            className={`flex items-center justify-center rounded-xl bg-black/48 backdrop-blur-md border border-white/15 text-white/90 hover:bg-white/20 transition cursor-pointer ${
+              isShortScreen ? "w-9 h-9" : "p-2.5"
+            }`}
           >
-            {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+            {muted ? (
+              <VolumeX className={isShortScreen ? "w-4 h-4" : "w-5 h-5"} />
+            ) : (
+              <Volume2 className={isShortScreen ? "w-4 h-4" : "w-5 h-5"} />
+            )}
           </button>
         </div>
       )}
@@ -1186,6 +1397,7 @@ export default function RacingGooGame() {
           bestScore={hud.bestScore}
           raceWins={hud.raceWins}
           policeBestDistanceM={hud.policeBestDistanceM}
+          isShortScreen={isShortScreen}
           onSelectMode={(mode) => {
             if (mode === "race") handleStartRace();
             else if (mode === "police") handleStartPolice();
@@ -1972,6 +2184,7 @@ export default function RacingGooGame() {
         <SettingsModal
           settings={graphicsSettings}
           autoGas={hud.autoGas}
+          isShortScreen={isShortScreen}
           onChange={handleGraphicsChange}
           onToggleAutoGas={handleAutoGasToggle}
           onClose={() => setSettingsOpen(false)}

@@ -16,6 +16,7 @@ import { CarPlateConfig, PlayerCarConfig } from "@/game/types";
 interface PlateModalProps {
   plate: CarPlateConfig;
   selectedCar: PlayerCarConfig;
+  isShortScreen?: boolean;
   onChange: (next: CarPlateConfig) => void;
   onClose: () => void;
 }
@@ -119,6 +120,7 @@ export function MiniPlateIcon({ className = "" }: { className?: string }) {
 export default function PlateModal({
   plate,
   selectedCar,
+  isShortScreen = false,
   onChange,
   onClose,
 }: PlateModalProps) {
@@ -148,7 +150,11 @@ export default function PlateModal({
   return (
     <aside
       aria-label="Avtomobil nomer muharriri"
-      className="pointer-events-auto fixed z-30 bottom-0 inset-x-0 md:inset-x-auto md:right-4 md:top-16 md:bottom-auto md:w-[372px] max-h-[56dvh] md:max-h-[calc(100dvh-5rem)] flex flex-col rounded-t-3xl md:rounded-3xl bg-slate-950/72 backdrop-blur-xl border border-white/15 shadow-[0_-12px_40px_rgba(0,0,0,0.55),0_20px_60px_rgba(0,0,0,0.6)] overflow-hidden"
+      className={`pointer-events-auto fixed z-30 flex flex-col bg-slate-950/76 backdrop-blur-xl border border-white/15 shadow-[0_-12px_40px_rgba(0,0,0,0.55),0_20px_60px_rgba(0,0,0,0.6)] overflow-hidden ${
+        isShortScreen
+          ? "right-2 top-12 bottom-2 w-[310px] max-h-[82dvh] rounded-2xl text-xs"
+          : "bottom-0 inset-x-0 md:inset-x-auto md:right-4 md:top-16 md:bottom-auto md:w-[372px] max-h-[56dvh] md:max-h-[calc(100dvh-5rem)] rounded-t-3xl md:rounded-3xl"
+      }`}
     >
       {/* Mobile drag indicator */}
       <div className="md:hidden flex justify-center pt-2 pb-1">

@@ -18,6 +18,7 @@ import InstallPromptButton from "./InstallPromptButton";
 interface SettingsModalProps {
   settings: GraphicsSettings;
   autoGas: boolean;
+  isShortScreen?: boolean;
   onChange: (next: GraphicsSettings) => void;
   onToggleAutoGas: () => void;
   onClose: () => void;
@@ -48,6 +49,7 @@ const PRESETS: { id: GraphicsPreset; label: string; sub: string; badgeClass: str
 export default function SettingsModal({
   settings,
   autoGas,
+  isShortScreen = false,
   onChange,
   onToggleAutoGas,
   onClose,
@@ -73,11 +75,17 @@ export default function SettingsModal({
       role="dialog"
       aria-modal="true"
       aria-label="Sozlamalar"
-      className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/35 md:bg-black/50 md:backdrop-blur-xs pointer-events-auto"
+      className={`fixed inset-0 z-50 flex justify-center bg-black/40 md:bg-black/50 md:backdrop-blur-xs pointer-events-auto ${
+        isShortScreen ? "items-center p-2" : "items-end md:items-center"
+      }`}
       onClick={onClose}
     >
       <div
-        className="w-full md:w-[390px] max-h-[60dvh] md:max-h-[85dvh] flex flex-col rounded-t-3xl md:rounded-3xl bg-[#0b1020]/82 backdrop-blur-xl border border-white/15 shadow-[0_-12px_40px_rgba(0,0,0,0.55),0_20px_60px_rgba(0,0,0,0.65)] overflow-hidden"
+        className={`flex flex-col bg-[#0b1020]/86 backdrop-blur-xl border border-white/15 shadow-[0_-12px_40px_rgba(0,0,0,0.55),0_20px_60px_rgba(0,0,0,0.65)] overflow-hidden ${
+          isShortScreen
+            ? "w-full max-w-[440px] max-h-[84dvh] rounded-2xl text-xs"
+            : "w-full md:w-[390px] max-h-[60dvh] md:max-h-[85dvh] rounded-t-3xl md:rounded-3xl"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Mobile drag pill */}

@@ -17,6 +17,7 @@ interface ModeSelectModalProps {
   bestScore: number;
   raceWins: number;
   policeBestDistanceM: number;
+  isShortScreen?: boolean;
   onSelectMode: (mode: GameMode) => void;
   onClose: () => void;
 }
@@ -25,6 +26,7 @@ export default function ModeSelectModal({
   bestScore,
   raceWins,
   policeBestDistanceM,
+  isShortScreen = false,
   onSelectMode,
   onClose,
 }: ModeSelectModalProps) {
@@ -37,12 +39,16 @@ export default function ModeSelectModal({
       role="dialog"
       aria-modal="true"
       aria-label="Rejimni tanlang"
-      className="animate-backdrop-in fixed inset-0 z-40 flex flex-col items-center justify-center bg-black/65 backdrop-blur-md px-3 sm:px-5 overflow-hidden"
+      className="animate-backdrop-in fixed inset-0 z-40 flex flex-col items-center justify-center bg-black/68 backdrop-blur-md px-3 overflow-hidden"
       style={{
-        paddingTop: "max(10px, env(safe-area-inset-top))",
-        paddingBottom: "max(10px, env(safe-area-inset-bottom))",
-        paddingLeft: "max(12px, env(safe-area-inset-left))",
-        paddingRight: "max(12px, env(safe-area-inset-right))",
+        paddingTop: isShortScreen
+          ? "max(6px, env(safe-area-inset-top))"
+          : "max(10px, env(safe-area-inset-top))",
+        paddingBottom: isShortScreen
+          ? "max(6px, env(safe-area-inset-bottom))"
+          : "max(10px, env(safe-area-inset-bottom))",
+        paddingLeft: "max(10px, env(safe-area-inset-left))",
+        paddingRight: "max(10px, env(safe-area-inset-right))",
       }}
     >
       {/* Subtle GTA-6 Sunset + Police Ambient Glow */}
@@ -52,35 +58,61 @@ export default function ModeSelectModal({
         <div className="absolute -top-24 right-1/6 w-[380px] h-[380px] rounded-full bg-rose-600/14 blur-[130px]" />
       </div>
 
-      <div className="relative w-full max-w-[1160px] flex flex-col gap-2.5 sm:gap-4 landscape:gap-2.5 lg:landscape:gap-5 max-h-full">
+      <div
+        className={`relative w-full max-w-[1160px] flex flex-col max-h-full ${
+          isShortScreen ? "gap-1.5" : "gap-2.5 sm:gap-4"
+        }`}
+      >
         {/* Header Bar with Back Button at Top Left & Centered Title */}
-        <div className="relative flex items-center justify-between min-h-[38px] sm:min-h-[50px] shrink-0">
+        <div
+          className={`relative flex items-center justify-between shrink-0 ${
+            isShortScreen ? "min-h-[32px]" : "min-h-[38px] sm:min-h-[50px]"
+          }`}
+        >
           <button
             type="button"
             onClick={onClose}
-            className="relative z-10 inline-flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-black/55 hover:bg-white/15 border border-white/15 text-white text-xs sm:text-sm font-bold tracking-wide transition active:scale-95 cursor-pointer backdrop-blur-md"
+            className={`relative z-10 inline-flex items-center gap-1 rounded-xl bg-black/55 hover:bg-white/15 border border-white/15 text-white font-bold tracking-wide transition active:scale-95 cursor-pointer backdrop-blur-md ${
+              isShortScreen ? "px-2.5 py-1 text-[11px]" : "px-3 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm"
+            }`}
           >
-            <ArrowLeft className="w-4 h-4" />
+            <ArrowLeft className={isShortScreen ? "w-3.5 h-3.5" : "w-4 h-4"} />
             <span>Orqaga</span>
           </button>
 
           <div className="pointer-events-none absolute inset-x-0 flex flex-col items-center leading-tight">
-            <span className="text-[9px] sm:text-[11px] font-bold tracking-[0.28em] uppercase text-[#7dd3fc]">
-              RACINGGOO
-            </span>
-            <h2 className="text-lg sm:text-3xl landscape:text-xl lg:landscape:text-4xl font-black italic tracking-tight uppercase text-white drop-shadow-[0_4px_18px_rgba(0,0,0,0.65)]">
+            {!isShortScreen && (
+              <span className="text-[9px] sm:text-[11px] font-bold tracking-[0.28em] uppercase text-[#7dd3fc]">
+                RACINGGOO
+              </span>
+            )}
+            <h2
+              className={`font-black italic tracking-tight uppercase text-white drop-shadow-[0_4px_18px_rgba(0,0,0,0.65)] ${
+                isShortScreen ? "text-base" : "text-lg sm:text-3xl"
+              }`}
+            >
               REJIMNI <span className="text-[#00a2ff]">TANLANG</span>
             </h2>
           </div>
 
-          <div className="w-[78px] sm:w-[96px] shrink-0" aria-hidden="true" />
+          <div className={isShortScreen ? "w-[68px] shrink-0" : "w-[78px] sm:w-[96px] shrink-0"} aria-hidden="true" />
         </div>
 
-        {/* 3 Bold Mode Cards (3-column on desktop/landscape; clean compact scrollable stack on narrow portrait phones) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 landscape:grid-cols-3 gap-2.5 sm:gap-4 landscape:gap-2.5 lg:landscape:gap-5 w-full overflow-y-auto sm:overflow-visible landscape:overflow-visible tuning-scroll pr-0.5 sm:pr-0 pb-1">
-          {/* Card 1: ERKIN TRASSA (Endless Mode) */}
-          <div className="group relative flex flex-col justify-between rounded-2xl sm:rounded-3xl bg-[#0e121d]/94 border border-[#00a2ff]/35 hover:border-[#38bdf8] shadow-[0_14px_40px_rgba(0,0,0,0.58),0_0_22px_rgba(0,162,255,0.12)] hover:shadow-[0_18px_48px_rgba(0,162,255,0.3)] transition-all duration-300 overflow-hidden shrink-0">
-            <div className="relative w-full h-[116px] sm:h-[156px] landscape:h-[104px] lg:landscape:h-[172px] rounded-t-2xl sm:rounded-t-3xl overflow-hidden bg-gradient-to-br from-slate-800/90 via-[#0d192b] to-[#0e121d] shrink-0">
+        {/* 3 Bold Mode Cards (3-col horizontal grid on short landscape & desktop; scrollable stack on narrow portrait) */}
+        <div
+          className={`grid w-full tuning-scroll ${
+            isShortScreen
+              ? "grid-cols-3 gap-2 overflow-visible"
+              : "grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-4 max-h-[calc(100dvh-74px)] overflow-y-auto sm:overflow-visible pr-0.5 sm:pr-0 pb-1"
+          }`}
+        >
+          {/* Card 1: ERKIN TRASSA */}
+          <div className="group relative flex flex-col justify-between rounded-2xl bg-[#0e121d]/94 border border-[#00a2ff]/35 hover:border-[#38bdf8] shadow-[0_12px_36px_rgba(0,0,0,0.58)] hover:shadow-[0_16px_44px_rgba(0,162,255,0.3)] transition-all duration-300 overflow-hidden shrink-0">
+            <div
+              className={`relative w-full rounded-t-2xl overflow-hidden bg-gradient-to-br from-slate-800/90 via-[#0d192b] to-[#0e121d] shrink-0 ${
+                isShortScreen ? "h-[88px]" : "h-[116px] sm:h-[168px]"
+              }`}
+            >
               {!erkinImgError ? (
                 <img
                   src="/images/mode_erkin.jpg"
@@ -90,30 +122,58 @@ export default function ModeSelectModal({
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-cyan-950/70 via-slate-900 to-[#0e121d]">
-                  <InfinityIcon className="w-11 h-11 text-[#38bdf8]/45" />
+                  <InfinityIcon className="w-10 h-10 text-[#38bdf8]/45" />
                 </div>
               )}
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0e121d] via-[#0e121d]/20 to-transparent" />
-              <span className="absolute top-2 left-2.5 sm:top-2.5 sm:left-3 inline-flex items-center gap-1.5 px-2.5 py-0.5 sm:py-1 rounded-full bg-black/60 backdrop-blur-sm border border-[#38bdf8]/45 text-[#7dd3fc] text-[9px] sm:text-[10px] font-black tracking-[0.14em] uppercase shadow-lg">
-                <InfinityIcon className="w-3 h-3" />
+              <span
+                className={`absolute top-1.5 left-2 inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-sm border border-[#38bdf8]/45 text-[#7dd3fc] font-black tracking-[0.12em] uppercase shadow ${
+                  isShortScreen ? "px-1.5 py-0.5 text-[8px]" : "px-2.5 py-0.5 text-[9px] sm:text-[10px]"
+                }`}
+              >
+                <InfinityIcon className="w-2.5 h-2.5" />
                 <span>CHEKSIZ REJIM</span>
               </span>
             </div>
 
-            <div className="flex flex-col flex-1 justify-between p-3 sm:p-4 landscape:p-2.5 lg:landscape:p-5 pt-2 gap-2 sm:gap-3 landscape:gap-1.5 lg:landscape:gap-3.5">
-              <div className="flex flex-col gap-1 sm:gap-2">
-                <h3 className="text-lg sm:text-2xl landscape:text-base lg:landscape:text-[26px] font-black italic tracking-tight uppercase text-white leading-none [text-shadow:0_0_24px_rgba(56,189,248,0.35)]">
+            <div
+              className={`flex flex-col flex-1 justify-between ${
+                isShortScreen ? "p-2 pt-1.5 gap-1.5" : "p-3 sm:p-4 pt-2 gap-2 sm:gap-3"
+              }`}
+            >
+              <div className={`flex flex-col ${isShortScreen ? "gap-1" : "gap-1.5 sm:gap-2"}`}>
+                <h3
+                  className={`font-black italic tracking-tight uppercase text-white leading-none [text-shadow:0_0_20px_rgba(56,189,248,0.35)] ${
+                    isShortScreen ? "text-sm" : "text-lg sm:text-2xl"
+                  }`}
+                >
                   ERKIN <span className="text-[#38bdf8]">TRASSA</span>
                 </h3>
-                <p className="text-[11px] sm:text-xs landscape:text-[10px] lg:landscape:text-[13px] text-white/75 leading-snug line-clamp-2">
+                <p
+                  className={`text-white/75 leading-snug line-clamp-2 ${
+                    isShortScreen ? "text-[10px]" : "text-[11px] sm:text-xs"
+                  }`}
+                >
                   Cheksiz trassada trafik va furalar orasidan o&apos;tib eng yuqori rekord o&apos;rnating.
                 </p>
-                <div className="flex items-center justify-between px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-black/40 border border-white/10 backdrop-blur-sm">
-                  <span className="flex items-center gap-1 text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-amber-300/90">
-                    <Trophy className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">ENG YAXSHI NATIJA</span>
+                <div
+                  className={`flex items-center justify-between rounded-xl bg-black/40 border border-white/10 ${
+                    isShortScreen ? "px-2 py-1" : "px-2.5 sm:px-3 py-1.5 sm:py-2"
+                  }`}
+                >
+                  <span
+                    className={`flex items-center gap-1 font-bold uppercase tracking-wider text-amber-300/90 ${
+                      isShortScreen ? "text-[8px]" : "text-[9px] sm:text-[10px]"
+                    }`}
+                  >
+                    <Trophy className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{isShortScreen ? "REKORD" : "ENG YAXSHI NATIJA"}</span>
                   </span>
-                  <span className="font-[family-name:var(--font-mono)] text-xs sm:text-sm font-extrabold text-amber-300 tabular-nums ml-1">
+                  <span
+                    className={`font-[family-name:var(--font-mono)] font-extrabold text-amber-300 tabular-nums ml-1 ${
+                      isShortScreen ? "text-[11px]" : "text-xs sm:text-sm"
+                    }`}
+                  >
                     {bestScore.toLocaleString("ru-RU")}
                   </span>
                 </div>
@@ -122,17 +182,23 @@ export default function ModeSelectModal({
               <button
                 type="button"
                 onClick={() => onSelectMode("endless")}
-                className="w-full py-2.5 sm:py-3 landscape:py-2 lg:landscape:py-3 rounded-xl sm:rounded-2xl bg-white hover:bg-slate-100 text-black font-black italic text-sm sm:text-lg landscape:text-sm lg:landscape:text-lg tracking-wider uppercase flex items-center justify-center gap-1.5 border border-white shadow-[0_8px_22px_rgba(56,189,248,0.3)] hover:shadow-[0_10px_30px_rgba(56,189,248,0.52)] hover:-translate-y-0.5 active:scale-95 transition-all duration-200 cursor-pointer"
+                className={`w-full rounded-xl bg-white hover:bg-slate-100 text-black font-black italic tracking-wider uppercase flex items-center justify-center gap-1.5 border border-white shadow-[0_6px_18px_rgba(56,189,248,0.3)] hover:shadow-[0_10px_28px_rgba(56,189,248,0.52)] active:scale-95 transition-all duration-200 cursor-pointer ${
+                  isShortScreen ? "py-1.5 text-xs" : "py-2.5 sm:py-3 text-sm sm:text-lg"
+                }`}
               >
-                <Play className="w-4 h-4 fill-current" />
+                <Play className={`${isShortScreen ? "w-3 h-3" : "w-4 h-4"} fill-current`} />
                 <span>PLAY</span>
               </button>
             </div>
           </div>
 
-          {/* Card 2: POYGA 1V1 (Race Mode) */}
-          <div className="group relative flex flex-col justify-between rounded-2xl sm:rounded-3xl bg-[#0e121d]/94 border border-amber-400/40 hover:border-amber-300 shadow-[0_14px_40px_rgba(0,0,0,0.58),0_0_22px_rgba(249,115,22,0.14)] hover:shadow-[0_18px_48px_rgba(249,115,22,0.32)] transition-all duration-300 overflow-hidden shrink-0">
-            <div className="relative w-full h-[116px] sm:h-[156px] landscape:h-[104px] lg:landscape:h-[172px] rounded-t-2xl sm:rounded-t-3xl overflow-hidden bg-gradient-to-br from-slate-800/90 via-[#24131a] to-[#0e121d] shrink-0">
+          {/* Card 2: POYGA 1V1 */}
+          <div className="group relative flex flex-col justify-between rounded-2xl bg-[#0e121d]/94 border border-amber-400/40 hover:border-amber-300 shadow-[0_12px_36px_rgba(0,0,0,0.58)] hover:shadow-[0_16px_44px_rgba(249,115,22,0.32)] transition-all duration-300 overflow-hidden shrink-0">
+            <div
+              className={`relative w-full rounded-t-2xl overflow-hidden bg-gradient-to-br from-slate-800/90 via-[#24131a] to-[#0e121d] shrink-0 ${
+                isShortScreen ? "h-[88px]" : "h-[116px] sm:h-[168px]"
+              }`}
+            >
               {!poygaImgError ? (
                 <img
                   src="/images/mode_poyga.jpg"
@@ -142,30 +208,58 @@ export default function ModeSelectModal({
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-rose-950/70 via-slate-900 to-[#0e121d]">
-                  <Flag className="w-11 h-11 text-amber-400/45" />
+                  <Flag className="w-10 h-10 text-amber-400/45" />
                 </div>
               )}
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0e121d] via-[#0e121d]/20 to-transparent" />
-              <span className="absolute top-2 left-2.5 sm:top-2.5 sm:left-3 inline-flex items-center gap-1.5 px-2.5 py-0.5 sm:py-1 rounded-full bg-black/60 backdrop-blur-sm border border-amber-400/50 text-amber-300 text-[9px] sm:text-[10px] font-black tracking-[0.14em] uppercase shadow-lg">
-                <Flag className="w-3 h-3" />
+              <span
+                className={`absolute top-1.5 left-2 inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-sm border border-amber-400/50 text-amber-300 font-black tracking-[0.12em] uppercase shadow ${
+                  isShortScreen ? "px-1.5 py-0.5 text-[8px]" : "px-2.5 py-0.5 text-[9px] sm:text-[10px]"
+                }`}
+              >
+                <Flag className="w-2.5 h-2.5" />
                 <span>1 VS 1 • 2.5 KM</span>
               </span>
             </div>
 
-            <div className="flex flex-col flex-1 justify-between p-3 sm:p-4 landscape:p-2.5 lg:landscape:p-5 pt-2 gap-2 sm:gap-3 landscape:gap-1.5 lg:landscape:gap-3.5">
-              <div className="flex flex-col gap-1 sm:gap-2">
-                <h3 className="text-lg sm:text-2xl landscape:text-base lg:landscape:text-[26px] font-black italic tracking-tight uppercase text-white leading-none [text-shadow:0_0_24px_rgba(249,115,22,0.42)]">
+            <div
+              className={`flex flex-col flex-1 justify-between ${
+                isShortScreen ? "p-2 pt-1.5 gap-1.5" : "p-3 sm:p-4 pt-2 gap-2 sm:gap-3"
+              }`}
+            >
+              <div className={`flex flex-col ${isShortScreen ? "gap-1" : "gap-1.5 sm:gap-2"}`}>
+                <h3
+                  className={`font-black italic tracking-tight uppercase text-white leading-none [text-shadow:0_0_20px_rgba(249,115,22,0.42)] ${
+                    isShortScreen ? "text-sm" : "text-lg sm:text-2xl"
+                  }`}
+                >
                   POYGA <span className="text-amber-400">1V1</span>
                 </h3>
-                <p className="text-[11px] sm:text-xs landscape:text-[10px] lg:landscape:text-[13px] text-white/75 leading-snug line-clamp-2">
+                <p
+                  className={`text-white/75 leading-snug line-clamp-2 ${
+                    isShortScreen ? "text-[10px]" : "text-[11px] sm:text-xs"
+                  }`}
+                >
                   Raqib Lamborghini bilan yonma-yon start oling va finish chizig&apos;iga birinchi yetib boring!
                 </p>
-                <div className="flex items-center justify-between px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-black/40 border border-white/10 backdrop-blur-sm">
-                  <span className="flex items-center gap-1 text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-emerald-300/90">
-                    <Medal className="w-3.5 h-3.5 shrink-0" />
+                <div
+                  className={`flex items-center justify-between rounded-xl bg-black/40 border border-white/10 ${
+                    isShortScreen ? "px-2 py-1" : "px-2.5 sm:px-3 py-1.5 sm:py-2"
+                  }`}
+                >
+                  <span
+                    className={`flex items-center gap-1 font-bold uppercase tracking-wider text-emerald-300/90 ${
+                      isShortScreen ? "text-[8px]" : "text-[9px] sm:text-[10px]"
+                    }`}
+                  >
+                    <Medal className="w-3 h-3 shrink-0" />
                     <span>G&apos;ALABALAR</span>
                   </span>
-                  <span className="font-[family-name:var(--font-mono)] text-xs sm:text-sm font-extrabold text-emerald-300 tabular-nums ml-1">
+                  <span
+                    className={`font-[family-name:var(--font-mono)] font-extrabold text-emerald-300 tabular-nums ml-1 ${
+                      isShortScreen ? "text-[11px]" : "text-xs sm:text-sm"
+                    }`}
+                  >
                     {raceWins.toLocaleString("ru-RU")}
                   </span>
                 </div>
@@ -174,17 +268,23 @@ export default function ModeSelectModal({
               <button
                 type="button"
                 onClick={() => onSelectMode("race")}
-                className="w-full py-2.5 sm:py-3 landscape:py-2 lg:landscape:py-3 rounded-xl sm:rounded-2xl bg-gradient-to-r from-amber-500 to-rose-600 hover:brightness-110 text-white font-black italic text-sm sm:text-lg landscape:text-sm lg:landscape:text-lg tracking-wider uppercase flex items-center justify-center gap-1.5 border border-amber-200/50 shadow-[0_8px_24px_rgba(244,63,94,0.38)] hover:shadow-[0_10px_32px_rgba(249,115,22,0.58)] hover:-translate-y-0.5 active:scale-95 transition-all duration-200 cursor-pointer"
+                className={`w-full rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:brightness-110 text-white font-black italic tracking-wider uppercase flex items-center justify-center gap-1.5 border border-amber-200/50 shadow-[0_6px_18px_rgba(244,63,94,0.38)] hover:shadow-[0_10px_28px_rgba(249,115,22,0.58)] active:scale-95 transition-all duration-200 cursor-pointer ${
+                  isShortScreen ? "py-1.5 text-xs" : "py-2.5 sm:py-3 text-sm sm:text-lg"
+                }`}
               >
-                <Play className="w-4 h-4 fill-current" />
+                <Play className={`${isShortScreen ? "w-3 h-3" : "w-4 h-4"} fill-current`} />
                 <span>PLAY</span>
               </button>
             </div>
           </div>
 
-          {/* Card 3: POLITSIYADAN QOCHISH (Police Chase Mode) */}
-          <div className="group relative flex flex-col justify-between rounded-2xl sm:rounded-3xl bg-[#0e121d]/94 border border-blue-500/45 hover:border-rose-400 shadow-[0_14px_40px_rgba(0,0,0,0.58),0_0_24px_rgba(59,130,246,0.16)] hover:shadow-[0_18px_50px_rgba(225,29,72,0.32)] transition-all duration-300 overflow-hidden shrink-0">
-            <div className="relative w-full h-[116px] sm:h-[156px] landscape:h-[104px] lg:landscape:h-[172px] rounded-t-2xl sm:rounded-t-3xl overflow-hidden bg-gradient-to-br from-blue-950/90 via-[#1b1024] to-[#0e121d] shrink-0">
+          {/* Card 3: POLITSIYADAN QOCHISH */}
+          <div className="group relative flex flex-col justify-between rounded-2xl bg-[#0e121d]/94 border border-blue-500/45 hover:border-rose-400 shadow-[0_12px_36px_rgba(0,0,0,0.58)] hover:shadow-[0_16px_44px_rgba(225,29,72,0.32)] transition-all duration-300 overflow-hidden shrink-0">
+            <div
+              className={`relative w-full rounded-t-2xl overflow-hidden bg-gradient-to-br from-blue-950/90 via-[#1b1024] to-[#0e121d] shrink-0 ${
+                isShortScreen ? "h-[88px]" : "h-[116px] sm:h-[168px]"
+              }`}
+            >
               {!policeImgError ? (
                 <img
                   src="/images/mode_police.jpg"
@@ -194,30 +294,58 @@ export default function ModeSelectModal({
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-blue-950/80 via-slate-900 to-rose-950/80">
-                  <Siren className="w-11 h-11 text-rose-400/60" />
+                  <Siren className="w-10 h-10 text-rose-400/60" />
                 </div>
               )}
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0e121d] via-[#0e121d]/20 to-transparent" />
-              <span className="absolute top-2 left-2.5 sm:top-2.5 sm:left-3 inline-flex items-center gap-1.5 px-2.5 py-0.5 sm:py-1 rounded-full bg-black/65 backdrop-blur-sm border border-rose-400/55 text-white text-[9px] sm:text-[10px] font-black tracking-[0.14em] uppercase shadow-lg">
-                <Siren className="w-3 h-3 text-rose-400" />
+              <span
+                className={`absolute top-1.5 left-2 inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-sm border border-rose-400/55 text-white font-black tracking-[0.12em] uppercase shadow ${
+                  isShortScreen ? "px-1.5 py-0.5 text-[8px]" : "px-2.5 py-0.5 text-[9px] sm:text-[10px]"
+                }`}
+              >
+                <Siren className="w-2.5 h-2.5 text-rose-400" />
                 <span>TA&apos;QIB • <span className="text-blue-300">YPX</span></span>
               </span>
             </div>
 
-            <div className="flex flex-col flex-1 justify-between p-3 sm:p-4 landscape:p-2.5 lg:landscape:p-5 pt-2 gap-2 sm:gap-3 landscape:gap-1.5 lg:landscape:gap-3.5">
-              <div className="flex flex-col gap-1 sm:gap-2">
-                <h3 className="text-lg sm:text-xl landscape:text-base lg:landscape:text-[23px] font-black italic tracking-tight uppercase text-white leading-tight [text-shadow:0_0_20px_rgba(59,130,246,0.45)]">
+            <div
+              className={`flex flex-col flex-1 justify-between ${
+                isShortScreen ? "p-2 pt-1.5 gap-1.5" : "p-3 sm:p-4 pt-2 gap-2 sm:gap-3"
+              }`}
+            >
+              <div className={`flex flex-col ${isShortScreen ? "gap-1" : "gap-1.5 sm:gap-2"}`}>
+                <h3
+                  className={`font-black italic tracking-tight uppercase text-white leading-tight [text-shadow:0_0_20px_rgba(59,130,246,0.45)] ${
+                    isShortScreen ? "text-xs" : "text-lg sm:text-xl"
+                  }`}
+                >
                   POLITSIYADAN <span className="text-rose-400">QOCHISH</span>
                 </h3>
-                <p className="text-[11px] sm:text-xs landscape:text-[10px] lg:landscape:text-[13px] text-white/75 leading-snug line-clamp-2">
+                <p
+                  className={`text-white/75 leading-snug line-clamp-2 ${
+                    isShortScreen ? "text-[10px]" : "text-[11px] sm:text-xs"
+                  }`}
+                >
                   Politsiya Dodge mashinasidan qoching! Sirena va YPX dan qutulib eng uzoq masofani bosing.
                 </p>
-                <div className="flex items-center justify-between px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-black/40 border border-white/10 backdrop-blur-sm">
-                  <span className="flex items-center gap-1 text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-blue-300/90">
-                    <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-rose-400" />
-                    <span className="truncate">ENG UZOQ QOCHISH</span>
+                <div
+                  className={`flex items-center justify-between rounded-xl bg-black/40 border border-white/10 ${
+                    isShortScreen ? "px-2 py-1" : "px-2.5 sm:px-3 py-1.5 sm:py-2"
+                  }`}
+                >
+                  <span
+                    className={`flex items-center gap-1 font-bold uppercase tracking-wider text-blue-300/90 ${
+                      isShortScreen ? "text-[8px]" : "text-[9px] sm:text-[10px]"
+                    }`}
+                  >
+                    <ShieldAlert className="w-3 h-3 shrink-0 text-rose-400" />
+                    <span className="truncate">{isShortScreen ? "REKORD" : "ENG UZOQ QOCHISH"}</span>
                   </span>
-                  <span className="font-[family-name:var(--font-mono)] text-xs sm:text-sm font-extrabold text-blue-200 tabular-nums ml-1">
+                  <span
+                    className={`font-[family-name:var(--font-mono)] font-extrabold text-blue-200 tabular-nums ml-1 ${
+                      isShortScreen ? "text-[11px]" : "text-xs sm:text-sm"
+                    }`}
+                  >
                     {policeBestDistanceM.toLocaleString("ru-RU")}m
                   </span>
                 </div>
@@ -226,9 +354,11 @@ export default function ModeSelectModal({
               <button
                 type="button"
                 onClick={() => onSelectMode("police")}
-                className="w-full py-2.5 sm:py-3 landscape:py-2 lg:landscape:py-3 rounded-xl sm:rounded-2xl bg-gradient-to-r from-blue-600 via-indigo-600 to-rose-600 hover:brightness-110 text-white font-black italic text-sm sm:text-lg landscape:text-sm lg:landscape:text-lg tracking-wider uppercase flex items-center justify-center gap-1.5 border border-blue-300/45 shadow-[0_8px_24px_rgba(59,130,246,0.38)] hover:shadow-[0_10px_32px_rgba(225,29,72,0.55)] hover:-translate-y-0.5 active:scale-95 transition-all duration-200 cursor-pointer"
+                className={`w-full rounded-xl bg-gradient-to-r from-blue-600 via-indigo-600 to-rose-600 hover:brightness-110 text-white font-black italic tracking-wider uppercase flex items-center justify-center gap-1.5 border border-blue-300/45 shadow-[0_6px_18px_rgba(59,130,246,0.38)] hover:shadow-[0_10px_28px_rgba(225,29,72,0.55)] active:scale-95 transition-all duration-200 cursor-pointer ${
+                  isShortScreen ? "py-1.5 text-xs" : "py-2.5 sm:py-3 text-sm sm:text-lg"
+                }`}
               >
-                <Play className="w-4 h-4 fill-current" />
+                <Play className={`${isShortScreen ? "w-3 h-3" : "w-4 h-4"} fill-current`} />
                 <span>PLAY</span>
               </button>
             </div>
